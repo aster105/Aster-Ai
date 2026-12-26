@@ -1,0 +1,131 @@
+"""Central configuration and safe path definitions for ASTER AI."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Dict, List
+
+
+PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+DATA_DIR: Path = PROJECT_ROOT / "data"
+NOTES_DIR: Path = PROJECT_ROOT / "workspace_notes"
+DB_PATH: Path = DATA_DIR / "aster_ai.db"
+LOG_PATH: Path = DATA_DIR / "aster_ai.log"
+
+DEFAULT_LM_STUDIO_URL = "http://localhost:1235"
+DEFAULT_CONTEXT_LENGTH = 4096
+DEFAULT_TEMPERATURE = 0.7
+DEFAULT_MAX_TOKENS = 1024
+SINGLE_LLM_MIN_SIZE_BYTES = 500_000_000  # ~500 MB threshold for "large" LLM slot
+
+# Preferred patterns matched dynamically against models discovered via LM Studio API.
+ROLE_PATTERNS: Dict[str, List[str]] = {
+    "primary": ["google/gemma-4-e2b", "gemma-4-e2b", "gemma-4", "gemma"],
+    "reasoning": ["phi-4-mini-reasoning", "phi-4", "reasoning", "deepseek-r1"],
+    "coding": ["qwen2.5-coder-3b-instruct", "qwen2.5-coder", "coder", "codellama"],
+    "function": ["functiongemma-270m-it", "functiongemma", "function"],
+    "embedding_primary": [
+        "text-embedding-embeddinggemma-300m",
+        "embeddinggemma",
+        "embedding-gemma",
+    ],
+    "embedding_alt": [
+        "text-embedding-nomic-embed-text-v1.5",
+        "nomic-embed",
+        "nomic",
+    ],
+}
+
+ROLE_LABELS: Dict[str, str] = {
+    "primary": "Primary Intelligence",
+    "reasoning": "Math & Reasoning",
+    "coding": "Programming",
+    "function": "Function Calling",
+    "embedding_primary": "Semantic Memory",
+    "embedding_alt": "Alt Embeddings",
+}
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are ASTER AI, a sharp, calm, concise offline desktop AI assistant "
+    "inspired by JARVIS. You run locally on the user's machine. Be accurate, "
+    "practical, and direct. Never claim to have executed system actions unless "
+    "a tool result explicitly confirms it."
+)
+
+# Strictly allowlisted apps that can be opened ONLY after explicit user confirmation.
+APPROVED_APPS: Dict[str, List[str]] = {
+    "notepad": ["notepad.exe"],
+    "calculator": ["calc.exe"],
+    "explorer_project": ["explorer.exe", str(PROJECT_ROOT)],
+}
+
+
+@dataclass
+class AppConfig:
+    """User-editable persistent settings."""
+
+    lm_studio_url: str = DEFAULT_LM_STUDIO_URL
+    theme: str = "jarvis"  # "jarvis" (blue) | "ultron" (red)
+    context_length: int = DEFAULT_CONTEXT_LENGTH
+    max_response_tokens: int = DEFAULT_MAX_TOKENS
+    temperature: float = DEFAULT_TEMPERATURE
+    auto_route: bool = True
+    manual_model_id: str = ""
+    single_llm_mode: bool = True
+    auto_load_models: bool = True
+    load_timeout_seconds: int = 120
+    request_timeout_seconds: int = 180
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
+
+    # Optional explicit overrides per role (empty = auto-match from discovered models)
+    role_overrides: Dict[str, str] = field(default_factory=dict)
+
+    # Semantic memory settings
+    memory_enabled: bool = True
+    memory_top_k: int = 4
+    memory_min_score: float = 0.35
+    memory_embedding_role: str = "embedding_primary"  # or "embedding_alt"
+    memory_auto_index: bool = True
+    unload_embedding_after_use: bool = False
+
+    # Safe tool / function-calling settings
+    tools_enabled: bool = True
+    allow_external_paths_with_approval: bool = True
+
+    # Voice settings
+    tts_enabled: bool = False
+    tts_rate: int = 1  # Windows SAPI rate: -10..10 (1 is slightly crisp)
+    tts_volume: int = 90  # 0..100
+    stt_model_size: str = "base"  # Used only if faster-whisper is installed
+
+    def normalized_base_url(self) -> str:
+        url = (self.lm_studio_url or DEFAULT_LM_STUDIO_URL).strip().rstrip("/")
+        if url.endswith("/v1"):
+            url = url[:-3].rstrip("/")
+        return url
+
+    def openai_base_url(self) -> str:
+        return f"{self.normalized_base_url()}/v1"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AppConfig":
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+def ensure_directories() -> None:
+    """Create project-local runtime folders only."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    NOTES_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative offline token estimator tuned for 4096-token budget safety."""
+    if not text:
+        return 0
+    # ~3.6 chars/token handles code, punctuation, and markdown safely.
+    return max(1, int(len(text) / 3.6) + 1)
