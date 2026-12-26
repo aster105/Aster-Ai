@@ -1,0 +1,4 @@
+# Optional offline microphone transcription dependencies (install explicitly).
+sounddevice>=0.4.6,<1.0.0
+faster-whisper>=1.0.3,<2.0.0
+huggingface-hub>=0.23.0,<1.0.0

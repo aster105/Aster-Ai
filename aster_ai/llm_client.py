@@ -15,10 +15,55 @@ from typing import Any, Callable, Dict, Generator, List, Optional
 from urllib.parse import urlparse
 
 import httpx
+import psutil
+from .monitor import HardwareMonitor
 
 from .config import DEFAULT_CONTEXT_LENGTH, SINGLE_LLM_MIN_SIZE_BYTES
 
 logger = logging.getLogger(__name__)
+
+
+def estimate_model_allocation(model_bytes: int, context_length: int, gpu_offload_bytes: int = 0) -> Dict[str, int]:
+    """Separate estimates; file size is not a measurement of runtime allocation."""
+    weights = max(0, int(model_bytes * 1.08))
+    gpu_weights = min(weights, max(0, int(gpu_offload_bytes)))
+    cpu_weights = weights - gpu_weights
+    kv_cache = max(256 * 1024**2, int(max(512, context_length) * 160_000))
+    overhead = 384 * 1024**2
+    return {"cpu_weights": cpu_weights, "gpu_weights": gpu_weights,
+            "kv_cache": kv_cache, "runtime_overhead": overhead,
+            "cpu_total": cpu_weights + kv_cache + overhead,
+            "gpu_total": gpu_weights}
+
+
+def context_admission_options(model_bytes: int, available: int, headroom: int, gpu_offload: int) -> List[tuple[int, Dict[str, int]]]:
+    return [(ctx, estimate_model_allocation(model_bytes, ctx, gpu_offload))
+            for ctx in (4096, 2048, 1024)
+            if resource_admission(available, estimate_model_allocation(model_bytes, ctx, gpu_offload)["cpu_total"], headroom)]
+
+
+def resource_admission(available_bytes: int, required_estimate_bytes: int, headroom_bytes: int) -> bool:
+    """Admission based on incremental CPU estimate and measured available RAM."""
+    return int(available_bytes) - int(required_estimate_bytes) >= int(headroom_bytes)
+
+
+def resource_mode_decision(mode: str, available: int, estimated: int, headroom: int,
+                           critical_bytes: int = 512 * 1024**2) -> tuple[str, bool]:
+    """Return normalized mode and whether loading must be blocked."""
+    normalized = mode if mode in {"native", "adaptive", "strict"} else "adaptive"
+    if int(available) < critical_bytes:
+        return normalized, True
+    return normalized, normalized == "strict" and not resource_admission(available, estimated, headroom)
+
+_OPENAI_REASONING_EFFORT = {
+    "off": "none",
+    # LM Studio's advertised binary `on` accepts a graded effort on the
+    # OpenAI-compatible endpoint; medium is the confirmed toggle-on mapping.
+    "on": "medium",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+}
 
 
 class LMStudioError(RuntimeError):
@@ -43,6 +88,8 @@ class ModelInfo:
     tool_use: bool = False
     vision: bool = False
     reasoning: bool = False
+    reasoning_options: List[str] = field(default_factory=list)
+    reasoning_default: str = ""
     publisher: str = ""
 
     @property
@@ -74,6 +121,45 @@ class ModelInfo:
         if self.display_name:
             return self.display_name
         return self.id.split("/")[-1]
+
+
+def reasoning_options_for_model(model: ModelInfo | None) -> List[str]:
+    """Return validated advertised settings; missing metadata means unsupported."""
+    if model is None:
+        return []
+    valid = {"off", "on", "low", "medium", "high"}
+    return [option for option in model.reasoning_options if option in valid]
+
+
+def resolve_reasoning_effort(model: ModelInfo, preference: str, *, voice: bool = False) -> Optional[str]:
+    """Resolve Auto to the server default and reject stale or unsupported choices."""
+    options = reasoning_options_for_model(model)
+    choice = (preference or "auto").strip().lower()
+    if voice and not preference and "off" in options:
+        choice = "off"
+    if choice in ("", "auto"):
+        return None
+    if not options:
+        raise LMStudioError(
+            f"Model '{model.id}' does not advertise native reasoning controls; "
+            f"saved preference '{choice}' was not applied. Select Auto or refresh model capabilities."
+        )
+    if choice not in options:
+        supported = ", ".join(options) or "none"
+        raise LMStudioError(
+            f"Model '{model.id}' does not support reasoning '{choice}'. "
+            f"Advertised options: {supported}. No request was sent."
+        )
+    return choice
+
+
+def openai_reasoning_effort(preference: str) -> str:
+    """Translate LM Studio model capability labels to chat-completions effort values."""
+    choice = (preference or "").strip().lower()
+    try:
+        return _OPENAI_REASONING_EFFORT[choice]
+    except KeyError as exc:
+        raise LMStudioError(f"Unsupported reasoning setting for chat completions: {preference}") from exc
 
 
 def _ensure_localhost_only(url: str) -> None:
@@ -163,6 +249,15 @@ class LMStudioClient:
                         quant = item.get("quantization")
                         quant_name = quant.get("name", "") if isinstance(quant, dict) else str(quant or "")
                         caps = item.get("capabilities") or {}
+                        reasoning_caps = caps.get("reasoning") if isinstance(caps, dict) else None
+                        valid_options = {"off", "on", "low", "medium", "high"}
+                        raw_options = reasoning_caps.get("allowed_options") or [] if isinstance(reasoning_caps, dict) else []
+                        reasoning_options = [
+                            str(option).lower() for option in raw_options
+                            if str(option).lower() in valid_options
+                        ] if isinstance(raw_options, list) else []
+                        raw_default = str(reasoning_caps.get("default") or "").lower() if isinstance(reasoning_caps, dict) else ""
+                        reasoning_default = raw_default if raw_default in reasoning_options else ""
                         instances = item.get("loaded_instances") or []
                         instance_ids: List[str] = []
                         loaded_ctx = 0
@@ -190,7 +285,9 @@ class LMStudioClient:
                                 loaded_instance_ids=instance_ids,
                                 tool_use=bool(caps.get("trained_for_tool_use", False)),
                                 vision=bool(caps.get("vision", False)),
-                                reasoning=bool(caps.get("reasoning", False)),
+                                reasoning=bool(reasoning_options),
+                                reasoning_options=reasoning_options,
+                                reasoning_default=reasoning_default,
                                 publisher=str(item.get("publisher") or ""),
                             )
                         )
@@ -355,6 +452,8 @@ class LMStudioClient:
         single_llm_mode: bool = True,
         context_length: Optional[int] = None,
         status_cb: Optional[Callable[[str], None]] = None,
+        ram_headroom_gb: float = 2.0,
+        resource_mode: str = "adaptive",
     ) -> ModelInfo:
         """Guarantee target LLM is loaded and (in single-LLM mode) other large LLMs are unloaded."""
         with self._load_lock:
@@ -364,6 +463,40 @@ class LMStudioClient:
                 raise LMStudioError(
                     f"Model '{target_model_id}' is not installed in LM Studio."
                 )
+
+            if target.loaded and (target.is_embedding or target.loaded_context_length >= int(context_length or self.context_length)):
+                return target
+
+            # Model file size is only a rough requirement estimate; OS available RAM is measured.
+            _gpu_name, total_vram_mb = HardwareMonitor._detect_primary_gpu()
+            _gpu_pct, used_vram_mb, gpu_status = HardwareMonitor._poll_windows_gpu_counters()
+            free_vram = max(0, int((total_vram_mb or 0) - (used_vram_mb or 0)) * 1024**2) if gpu_status == "live" else 0
+            allocation = estimate_model_allocation(target.size_bytes, int(context_length or self.context_length), max(0, free_vram - 512 * 1024**2))
+            required_estimate = allocation["cpu_total"] if target.size_bytes else 2 * 1024**3
+            headroom = int(max(0.5, float(ram_headroom_gb)) * 1024**3)
+            available = int(psutil.virtual_memory().available)
+            mode = resource_mode if resource_mode in {"native", "adaptive", "strict"} else "adaptive"
+            if available < 512 * 1024**2:
+                raise LMStudioError(f"Critical memory protection: {available/1024**3:.2f} GB RAM available.")
+            estimate_fails = not resource_admission(available, required_estimate, headroom)
+            if mode == "strict" and estimate_fails:
+                raise LMStudioError(f"Strict resource admission rejected estimated CPU allocation {required_estimate/1024**3:.1f} GB plus {headroom/1024**3:.1f} GB headroom.")
+            if mode == "adaptive" and estimate_fails and status_cb:
+                status_cb(f"Adaptive estimate uncertain: estimated CPU {required_estimate/1024**3:.1f} GB; measured RAM available {available/1024**3:.1f} GB. LM Studio will attempt allocation.")
+            if mode == "adaptive" and available < headroom:
+                for m in models:
+                    if m.id != target.id and m.loaded:
+                        if status_cb:
+                            status_cb(f"Resource pressure: unloading inactive {m.short_label} (RAM admission)")
+                        self.unload_model(m)
+                        available = int(psutil.virtual_memory().available)
+                        if available >= 512 * 1024**2:
+                            break
+                available = int(psutil.virtual_memory().available)
+                if available < 512 * 1024**2:
+                    options = context_admission_options(target.size_bytes, available, headroom, allocation["gpu_weights"])
+                    suggested = ", ".join(str(ctx) for ctx, _ in options) or "none within current RAM headroom"
+                    logger.warning("Adaptive mode allowing LM Studio allocation despite uncertain estimate; suggested contexts %s", suggested)
 
             if single_llm_mode and not target.is_embedding:
                 for m in models:
@@ -425,6 +558,7 @@ class LMStudioClient:
         max_tokens: int = 1024,
         stop_event: Optional[threading.Event] = None,
         on_reasoning: Optional[Callable[[str], None]] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> Generator[str, None, Dict[str, Any]]:
         """Stream real tokens from LM Studio /v1/chat/completions.
 
@@ -438,11 +572,58 @@ class LMStudioClient:
             "max_tokens": int(max_tokens),
             "stream": True,
         }
+        if reasoning_effort is not None:
+            normalized_effort = str(reasoning_effort).lower()
+            payload["reasoning_effort"] = openai_reasoning_effort(normalized_effort)
         start = time.perf_counter()
         finish_reason = ""
         usage: Dict[str, Any] = {}
         chunk_count = 0
         reasoning_buffer: List[str] = []
+        inline_buffer = ""
+        inline_in_reasoning = False
+
+        def _publish_reasoning(text: str) -> None:
+            if text:
+                reasoning_buffer.append(text)
+                if on_reasoning:
+                    on_reasoning(text)
+
+        def _filter_inline_reasoning(text: str, final: bool = False) -> List[str]:
+            nonlocal inline_buffer, inline_in_reasoning
+            inline_buffer += text
+            visible: List[str] = []
+            while inline_buffer:
+                if inline_in_reasoning:
+                    close = inline_buffer.find("</think>")
+                    if close >= 0:
+                        _publish_reasoning(inline_buffer[:close])
+                        inline_buffer = inline_buffer[close + len("</think>"):]
+                        inline_in_reasoning = False
+                        continue
+                    if final:
+                        _publish_reasoning(inline_buffer)
+                        inline_buffer = ""
+                    else:
+                        safe = max(0, len(inline_buffer) - len("</think>") + 1)
+                        _publish_reasoning(inline_buffer[:safe])
+                        inline_buffer = inline_buffer[safe:]
+                    break
+                opening = inline_buffer.find("<think>")
+                if opening >= 0:
+                    visible.append(inline_buffer[:opening])
+                    inline_buffer = inline_buffer[opening + len("<think>"):]
+                    inline_in_reasoning = True
+                    continue
+                if final:
+                    visible.append(inline_buffer)
+                    inline_buffer = ""
+                else:
+                    safe = max(0, len(inline_buffer) - len("<think>") + 1)
+                    visible.append(inline_buffer[:safe])
+                    inline_buffer = inline_buffer[safe:]
+                break
+            return [part for part in visible if part]
 
         try:
             with self._http(timeout=float(self.request_timeout)) as client:
@@ -453,9 +634,14 @@ class LMStudioClient:
                 ) as resp:
                     if resp.status_code != 200:
                         body = resp.read().decode("utf-8", errors="replace")
-                        raise LMStudioError(
-                            f"LM Studio returned HTTP {resp.status_code}: {body[:300]}"
-                        )
+                        message = f"LM Studio returned HTTP {resp.status_code}: {body[:500]}"
+                        if reasoning_effort is not None and resp.status_code in (400, 422):
+                            api_value = payload["reasoning_effort"]
+                            message += (
+                                f" Reasoning setting '{reasoning_effort}' (sent as '{api_value}') was rejected by this LM Studio "
+                                "version or model; no fallback was sent. Refresh model capabilities and choose Auto or a supported option."
+                            )
+                        raise LMStudioError(message)
                     for line in resp.iter_lines():
                         if stop_event and stop_event.is_set():
                             finish_reason = "stopped"
@@ -480,15 +666,19 @@ class LMStudioClient:
                         if choice.get("finish_reason"):
                             finish_reason = str(choice["finish_reason"])
                         delta = choice.get("delta") or {}
-                        r_text = delta.get("reasoning_content") or ""
+                        r_text = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                        if isinstance(r_text, dict):
+                            r_text = r_text.get("content") or ""
                         if r_text:
-                            reasoning_buffer.append(r_text)
-                            if on_reasoning:
-                                on_reasoning(r_text)
+                            _publish_reasoning(str(r_text))
                         text = delta.get("content") or ""
                         if text:
-                            chunk_count += 1
-                            yield text
+                            for visible_text in _filter_inline_reasoning(str(text)):
+                                chunk_count += 1
+                                yield visible_text
+            for visible_text in _filter_inline_reasoning("", final=True):
+                chunk_count += 1
+                yield visible_text
         except httpx.HTTPError as exc:
             raise LMStudioError(f"Streaming error from LM Studio: {exc}") from exc
 

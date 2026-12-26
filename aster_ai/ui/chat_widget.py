@@ -7,12 +7,14 @@ import re
 from typing import List, Optional
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QPlainTextEdit,
     QScrollArea,
     QVBoxLayout,
     QWidget,
@@ -142,8 +144,22 @@ class MessageBubble(QFrame):
         )
         self.lbl_body.setStyleSheet("font-size: 13px; line-height: 1.45;")
 
+        self.btn_reasoning = QPushButton("Show reasoning")
+        self.btn_reasoning.setCheckable(True)
+        self.btn_reasoning.setVisible(False)
+        self.btn_reasoning.setFixedHeight(22)
+        self.btn_reasoning.setStyleSheet("font-size: 10px; padding: 1px 7px; text-align: left;")
+        self.btn_reasoning.toggled.connect(self._toggle_reasoning)
+        self.txt_reasoning = QPlainTextEdit()
+        self.txt_reasoning.setReadOnly(True)
+        self.txt_reasoning.setMaximumHeight(150)
+        self.txt_reasoning.setVisible(False)
+        self.txt_reasoning.setStyleSheet("font-family: Consolas, monospace; font-size: 11px;")
+
         outer.addLayout(header)
         outer.addWidget(self.lbl_body)
+        outer.addWidget(self.btn_reasoning)
+        outer.addWidget(self.txt_reasoning)
 
         self._refresh_meta()
         self._refresh_body()
@@ -182,6 +198,23 @@ class MessageBubble(QFrame):
             self._model_id = model_id
         self._refresh_meta()
 
+    def append_reasoning_text(self, text: str) -> None:
+        if not text:
+            return
+        cursor = self.txt_reasoning.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        self.txt_reasoning.setTextCursor(cursor)
+        self.txt_reasoning.insertPlainText(text)
+        self.btn_reasoning.setText(f"Show reasoning ({len(self.txt_reasoning.toPlainText())} chars)")
+        self.btn_reasoning.setVisible(True)
+
+    def _toggle_reasoning(self, expanded: bool) -> None:
+        self.txt_reasoning.setVisible(expanded)
+        self.btn_reasoning.setText(
+            f"Hide reasoning ({len(self.txt_reasoning.toPlainText())} chars)" if expanded
+            else f"Show reasoning ({len(self.txt_reasoning.toPlainText())} chars)"
+        )
+
     def set_theme(self, theme: ThemePalette) -> None:
         self._theme = theme
         who_color = (
@@ -210,6 +243,10 @@ class ChatTranscriptView(QScrollArea):
 
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.setInterval(15)
+        self._scroll_timer.timeout.connect(self._scroll_now)
 
         self._container = QWidget()
         self._container.setStyleSheet("background: transparent;")
@@ -276,10 +313,12 @@ class ChatTranscriptView(QScrollArea):
         return bubble
 
     def scroll_to_bottom(self) -> None:
-        QTimer.singleShot(
-            20,
-            lambda: self.verticalScrollBar().setValue(self.verticalScrollBar().maximum()),
-        )
+        # A single-shot timer coalesces repeated requests during a streamed response.
+        if not self._scroll_timer.isActive():
+            self._scroll_timer.start()
+
+    def _scroll_now(self) -> None:
+        self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
 
     def set_theme(self, theme: ThemePalette) -> None:
         self._theme = theme

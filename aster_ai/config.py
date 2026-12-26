@@ -73,6 +73,12 @@ class AppConfig:
     auto_route: bool = True
     manual_model_id: str = ""
     single_llm_mode: bool = True
+    performance_profile: str = "balanced"  # eco | balanced | performance
+    ram_headroom_gb: float = 2.0
+    resource_management_mode: str = "adaptive"  # native | adaptive | strict
+    resource_management_mode: str = "adaptive"  # native | adaptive | strict
+    thermal_warning_c: float = 85.0
+    model_retention_count: int = 1
     auto_load_models: bool = True
     load_timeout_seconds: int = 120
     request_timeout_seconds: int = 180
@@ -87,6 +93,9 @@ class AppConfig:
     memory_min_score: float = 0.35
     memory_embedding_role: str = "embedding_primary"  # or "embedding_alt"
     memory_auto_index: bool = True
+    memory_selective_index: bool = True
+    conversation_auto_summarize: bool = True
+    conversation_summary_trigger_ratio: float = 0.78
     unload_embedding_after_use: bool = False
 
     # Safe tool / function-calling settings
@@ -97,7 +106,14 @@ class AppConfig:
     tts_enabled: bool = False
     tts_rate: int = 1  # Windows SAPI rate: -10..10 (1 is slightly crisp)
     tts_volume: int = 90  # 0..100
-    stt_model_size: str = "base"  # Used only if faster-whisper is installed
+    stt_model_size: str = "tiny"  # Whisper Tiny keeps CPU/RAM use low on 8GB systems
+    stt_input_device: str = ""  # Empty selects the Windows default input device
+    stt_vad_enabled: bool = True
+    stt_model_paths: Dict[str, str] = field(default_factory=dict)  # Optional imported Tiny/Base model folders
+
+    # Per-model native reasoning preferences. Values are Auto/off/on/low/medium/high.
+    reasoning_text_preferences: Dict[str, str] = field(default_factory=dict)
+    reasoning_voice_preferences: Dict[str, str] = field(default_factory=dict)
 
     def normalized_base_url(self) -> str:
         url = (self.lm_studio_url or DEFAULT_LM_STUDIO_URL).strip().rstrip("/")
@@ -129,3 +145,20 @@ def estimate_tokens(text: str) -> int:
         return 0
     # ~3.6 chars/token handles code, punctuation, and markdown safely.
     return max(1, int(len(text) / 3.6) + 1)
+
+
+def performance_limits(profile: str, configured_context: int) -> dict:
+    """Conservative operational budgets; these are policy values, not benchmarks."""
+    key = (profile or "balanced").lower()
+    values = {
+        "eco": (2048, 0, 30, 1),
+        "balanced": (4096, 1, 20, 2),
+        "performance": (6144, 2, 15, 2),
+    }
+    context_cap, indexing, animation_hz, retention = values.get(key, values["balanced"])
+    return {
+        "context": max(512, min(int(configured_context), context_cap)),
+        "background_indexing": bool(indexing),
+        "animation_hz": animation_hz,
+        "retention": retention,
+    }

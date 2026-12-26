@@ -53,6 +53,10 @@ class AICoreWidget(QWidget):
         self._timer.timeout.connect(self._tick)
         self._timer.start()
 
+    def set_refresh_rate(self, hz: int) -> None:
+        """Set animation cadence, preserving a conservative 5–30 Hz range."""
+        self._timer.setInterval(round(1000 / max(5, min(30, int(hz)))))
+
     def set_theme(self, theme: ThemePalette) -> None:
         self._theme = theme
         self.update()
@@ -73,6 +77,8 @@ class AICoreWidget(QWidget):
         self._target_energy = max(0.18, min(1.0, float(level)))
 
     def _tick(self) -> None:
+        if self.isMinimized() or not self.isVisible():
+            return
         speed_map = {
             "idle": (0.35, -0.55, 0.9),
             "loading": (1.6, -2.4, 3.2),

@@ -1,5 +1,25 @@
 # ASTER AI
 
+Conversation summaries are stored separately from original message history, updated incrementally and marked as untrusted context. Context construction prioritizes recent messages and bounds oversized context payloads. Manual summarization is serialized against text/voice inference. Sensitive-marker or tombstoned messages are excluded from summary input. Summary generation remains model-dependent and cooperative cancellation waits for an active native stream call to return.
+
+## Resource management modes (V1.2.6)
+
+Native delegates allocation to LM Studio, Adaptive (default) treats configured RAM headroom as a soft target and allows LM Studio to attempt allocation when estimates are uncertain, and Strict applies the conservative pre-load estimate gate. Critical-memory protection and genuine LM Studio allocation error handling remain active. CPU RAM and VRAM are managed as separate pools.
+
+## Performance profiles (V1.2)
+
+Settings → Routing provides Eco, Balanced and Performance profiles. They apply conservative context caps (2K, 4K and 6K respectively), enable automatic memory indexing only in Balanced/Performance, and define animation/retention policy values. The configured context remains an upper bound, and discovered model context metadata further clamps requests. Profile budgets are policy choices, not measured performance claims. Token counts remain approximate because ASTER does not have each model's tokenizer locally. Conversation history remains complete in SQLite; only request context is trimmed.
+
+The hardware monitor reports live CPU/RAM and Windows GPU counters when available. GPU temperature is not currently exposed by the app; no thermal value should be inferred from utilization or VRAM. Performance and model loading latency should be read from actual local diagnostics when available rather than estimated from the profile name.
+
+Model loading checks measured OS available RAM against a conservative model-size estimate and the configured headroom. If necessary it unloads inactive LM Studio instances (including embedding/function models), rechecks available RAM, and gives an actionable failure when admission remains insufficient. Model file size is only an estimate of runtime memory; GPU offload and shared-memory behavior can differ.
+
+Admission now estimates CPU weights, GPU weights, KV cache, and runtime overhead separately. It credits only measured dedicated free VRAM after a safety reserve; CPU and GPU memory are never added together. LM Studio's pre-load offload choice is not always exposed, so the GPU split is an uncertain estimate and warnings say so. Context can be reduced in Settings when KV cache is the limiting estimate.
+
+The Performance Diagnostics tab shows measured timings when available and labels missing measurements explicitly. Temperature values appear only if Windows exposes sensors through psutil; a configurable threshold suppresses optional automatic memory indexing under measured thermal pressure. The benchmark measurement helper is not yet connected to a UI workflow, so cold/warm comparison is not currently available.
+
+Settings → Performance Diagnostics includes a user-started cold/warm benchmark. It unloads the selected model for each profile, then measures load and cold inference followed by warm inference; the profile comparison option runs Eco, Balanced, and Performance sequentially. Cancel requests stop between native operations and are honored by streaming. RAM statistics are process snapshots; generated token rate remains estimated without a model tokenizer. Animation runs at the profile cadence and drops to 5 Hz under measured low-memory or thermal pressure, recovering after five clear one-second samples.
+
 A fully offline, futuristic desktop AI assistant inspired by **JARVIS** and **Ultron**, engineered specifically for constrained local hardware:
 
 - **CPU:** AMD Ryzen 5 5600H
@@ -52,6 +72,12 @@ flowchart TD
 | Function Calling | `functiongemma-270m-it` | Approved safe local tool calls |
 | Semantic Memory (Primary) | `text-embedding-embeddinggemma-300m` | Dense vector embeddings |
 | Semantic Memory (Alt) | `text-embedding-nomic-embed-text-v1.5` | Lightweight alternative embeddings |
+
+## Native Reasoning Controls
+
+ASTER AI reads each model's `capabilities.reasoning.allowed_options` and `default` from LM Studio's `GET /api/v1/models` response. Use the single **🧠 Reasoning** selector beside the chat input for Text interactions. Set independent per-model Voice preferences under **Settings → Voice & Safety**. **Auto** omits a reasoning parameter and keeps that model's LM Studio default. Only options advertised for the selected model are selectable; models without reasoning metadata disable the controls. Voice interactions default to **Off** when that model advertises `off`.
+
+The current chat client streams through `POST /v1/chat/completions`, so explicit settings are sent with `reasoning_effort` (`off` maps to `none` on this OpenAI-compatible endpoint). LM Studio 0.4.8 added support for this parameter and reasoning capability metadata. For a model that rejects an explicit option, ASTER reports the API error and does not retry with Auto or claim that reasoning was disabled. Reasoning is kept in a separate collapsible chat section; it is excluded from stored assistant answers, semantic memory indexing, and SAPI playback.
 
 ## Key Features
 
@@ -133,17 +159,23 @@ Aster Ai/
 ### Enabling Optional Offline Microphone Input (STT)
 
 ```powershell
-.venv\Scripts\pip.exe install sounddevice faster-whisper
+install_voice.bat
 ```
 
-On first microphone use, `faster-whisper` downloads its compact local model once (e.g., `base` int8 CPU model), after which transcription runs completely offline without consuming GPU VRAM.
+The optional packages are listed in `requirements-voice.txt` and install into the existing `.venv`. Restart ASTER AI, then open **Settings → Voice & Safety** to choose a microphone, run a microphone/SAPI diagnostic, and choose Whisper Tiny or Base. Tiny is the default for lower RAM use. Inference uses CPU INT8 and does not use GPU VRAM.
+
+Whisper model files are never fetched automatically. In Settings, click **Download Whisper Model** while online, then **Check Model Cache** to verify the local snapshot. Downloads report file progress, retry transient failures, and show the Hugging Face exception category and cause. The LM Studio loopback restriction applies only to LM Studio requests; Whisper downloads use Hugging Face Hub's normal TLS-verified connection and system proxy settings. You can also click **Import Local Model Folder** for a manually downloaded Faster Whisper folder containing `model.bin`, `config.json`, and a tokenizer/vocabulary file. Once cached/imported, microphone transcription uses the local model offline.
 
 ## Running Verification Tests
 
 Unit tests (offline, no LM Studio needed):
 ```powershell
-.venv\Scripts\python.exe -m pytest tests\test_core.py -v
+.venv\Scripts\python.exe -m pytest -q
 ```
+
+The offline suite mocks LM Studio and hardware APIs. It covers reasoning capability discovery, per-model Text/Voice preference persistence and switching, request parameters, separated streamed reasoning, and rejected-setting errors, alongside voice and core regressions.
+
+For local reasoning verification, start the LM Studio server and refresh models in ASTER. Use the single chat selector for Text, and **Settings → Voice & Safety** for the independent Voice preference by model. Confirm a model without reasoning metadata disables the relevant selector, Auto follows the model default, and rejected explicit settings appear as errors rather than being silently ignored. The speaker icon toggles SAPI replies; the microphone starts, stops, or cancels STT independently. LM Studio 0.4.8 or newer is required for the documented `reasoning_effort` and capability metadata support. Automated UI tests use mocked devices and do not verify live microphone/SAPI or LM Studio inference.
 
 Live end-to-end verification against a running LM Studio server:
 ```powershell
