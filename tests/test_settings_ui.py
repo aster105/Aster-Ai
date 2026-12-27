@@ -15,7 +15,7 @@ from aster_ai.llm_client import ModelInfo
 from aster_ai.storage import Storage
 from aster_ai.ui.dialogs import SettingsDialog
 from aster_ai.ui.main_window import AsterMainWindow
-from aster_ai.ui.theme import get_theme
+from aster_ai.ui.theme import THEMES, build_stylesheet, get_theme
 from aster_ai.voice import VoiceCapabilities, VoiceEngine
 
 
@@ -51,6 +51,81 @@ def test_settings_dialog_constructs_and_opens(app, mocked_voice_devices):
     dialog.close()
     dialog.deleteLater()
     app.processEvents()
+
+
+def test_animation_transition_controls_persist(app, mocked_voice_devices):
+    dialog = SettingsDialog(AppConfig(), _models(), mocked_voice_devices, get_theme("jarvis"))
+    dialog.sp_transition.setValue(850)
+    dialog.chk_reduced_motion.setChecked(True)
+    dialog._on_save()
+    result = dialog.result_config()
+    assert result.animation_transition_ms == 850
+    assert result.animation_reduced_motion is True
+    dialog.chk_audio_reactivity.setChecked(False)
+    dialog.sp_mic_sensitivity.setValue(72)
+    dialog.sp_audio_intensity.setValue(1.4)
+    dialog.sp_audio_smoothing.setValue(240)
+    dialog._on_save()
+    result=dialog.result_config()
+    assert result.audio_reactivity_enabled is False
+    assert result.microphone_sensitivity == 72
+    assert result.audio_animation_intensity == pytest.approx(1.4)
+    assert result.audio_smoothing_ms == 240
+    dialog.deleteLater()
+    app.processEvents()
+
+
+def test_appearance_preview_switch_custom_accent_and_reset(app, mocked_voice_devices):
+    dialog=SettingsDialog(AppConfig(theme="bad-theme"), _models(), mocked_voice_devices, get_theme("jarvis"))
+    assert dialog.cb_appearance_theme.currentData() == "jarvis"
+    dialog.cb_appearance_theme.setCurrentIndex(dialog.cb_appearance_theme.findData("matrix"))
+    assert dialog._appearance_preview_theme.key == "matrix"
+    dialog.ed_custom_accent.setText("#B34DFF")
+    assert dialog._appearance_preview_theme.accent_rgb == (179, 77, 255)
+    dialog.sp_core_glow.setValue(1.7)
+    dialog.sp_corner_radius.setValue(16)
+    assert "border-radius: 16px" in dialog.styleSheet()
+    dialog._reset_appearance()
+    assert dialog.cb_appearance_theme.currentData() == "jarvis"
+    assert dialog.ed_custom_accent.text() == ""
+    assert dialog.sp_core_glow.value() == pytest.approx(1.0)
+    assert dialog.sp_corner_radius.value() == 10
+    dialog.deleteLater(); app.processEvents()
+
+
+def test_appearance_preferences_persist_across_storage_restart(app, mocked_voice_devices, tmp_path):
+    dialog=SettingsDialog(AppConfig(), _models(), mocked_voice_devices, get_theme("jarvis"))
+    dialog.cb_appearance_theme.setCurrentIndex(dialog.cb_appearance_theme.findData("aster"))
+    dialog.ed_custom_accent.setText("#4AB3E8")
+    dialog.sp_core_glow.setValue(1.6)
+    dialog.sp_corner_radius.setValue(14)
+    dialog._on_save()
+    storage=Storage(tmp_path / "appearance.db")
+    try:
+        storage.save_config(dialog.result_config())
+        restored=storage.load_config()
+        assert restored.theme == "aster"
+        assert restored.custom_accent_color == "#4AB3E8"
+        assert restored.core_glow_intensity == pytest.approx(1.6)
+        assert restored.interface_corner_radius == 14
+    finally:
+        storage.close(); dialog.deleteLater(); app.processEvents()
+
+
+def test_all_builtin_theme_palettes_and_invalid_fallback():
+    assert set(THEMES) == {"aster", "jarvis", "ultron", "matrix"}
+    for key, palette in THEMES.items():
+        assert get_theme(key) is palette
+        stylesheet=build_stylesheet(palette, 13)
+        assert f"background-color: {palette.bg_root}" in stylesheet
+        assert f"border-radius: 13px" in stylesheet
+        assert f"background-color: {palette.danger_bg}" in stylesheet
+        assert palette.warn != palette.danger
+        assert palette.text_on_accent in ("#FFFFFF", "#000000")
+    assert get_theme("not-a-theme").key == "jarvis"
+    assert get_theme("matrix", "#GGGGGG").accent == THEMES["matrix"].accent
+    assert get_theme("matrix", "#abcdef").accent_rgb == (171, 205, 239)
+    assert get_theme("matrix", "#FFFFFF").text_on_accent == "#000000"
 
 
 def test_settings_voice_reasoning_options_change_and_persist(app, mocked_voice_devices, tmp_path):

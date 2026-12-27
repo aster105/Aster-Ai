@@ -40,6 +40,7 @@ class MessageRecord:
     approx_tokens: int = 0
     created_at: str = ""
     meta_json: str = "{}"
+    reasoning: str = ""
 
 
 @dataclass
@@ -106,6 +107,18 @@ class Storage:
 
                 CREATE INDEX IF NOT EXISTS idx_messages_conv
                     ON messages(conversation_id, id);
+
+                CREATE TABLE IF NOT EXISTS message_reasoning (
+                    message_id INTEGER PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    reasoning TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE,
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_message_reasoning_conv
+                    ON message_reasoning(conversation_id);
 
                 CREATE TABLE IF NOT EXISTS memories (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -268,10 +281,43 @@ class Storage:
 
     def delete_conversation(self, conv_id: str) -> None:
         with self._lock:
+            # Explicit cleanup keeps legacy databases (where foreign-key cascades
+            # may not have been enabled) free of orphaned reasoning/message rows.
+            self._conn.execute("DELETE FROM message_reasoning WHERE conversation_id = ?", (conv_id,))
+            self._conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
             self._conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
             self._conn.commit()
 
     # ── Messages ─────────────────────────────────────────────────────────────
+
+    def _upsert_reasoning_locked(
+        self, message_id: int, conversation_id: str, reasoning: str, created_at: str
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO message_reasoning (message_id, conversation_id, reasoning, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                conversation_id = excluded.conversation_id,
+                reasoning = excluded.reasoning,
+                created_at = excluded.created_at
+            """,
+            (int(message_id), conversation_id, reasoning, created_at),
+        )
+
+    def save_message_reasoning(
+        self, message_id: int, conversation_id: str, reasoning: str
+    ) -> None:
+        """Store or replace reasoning for exactly one message (no duplicate rows)."""
+        clean = reasoning or ""
+        with self._lock:
+            if clean:
+                self._upsert_reasoning_locked(message_id, conversation_id, clean, utc_now_iso())
+            else:
+                self._conn.execute(
+                    "DELETE FROM message_reasoning WHERE message_id = ?", (int(message_id),)
+                )
+            self._conn.commit()
 
     def add_message(
         self,
@@ -283,10 +329,12 @@ class Storage:
         routing_reason: str = "",
         duration_ms: int = 0,
         meta: Optional[Dict[str, Any]] = None,
+        reasoning: str = "",
     ) -> MessageRecord:
         now = utc_now_iso()
         tokens = estimate_tokens(content)
         meta_json = json.dumps(meta or {})
+        reasoning = reasoning or ""
         with self._lock:
             cur = self._conn.execute(
                 """
@@ -309,12 +357,14 @@ class Storage:
                     now,
                 ),
             )
+            msg_id = int(cur.lastrowid)
+            if reasoning:
+                self._upsert_reasoning_locked(msg_id, conversation_id, reasoning, now)
             self._conn.execute(
                 "UPDATE conversations SET updated_at = ? WHERE id = ?",
                 (now, conversation_id),
             )
             self._conn.commit()
-            msg_id = int(cur.lastrowid)
         return MessageRecord(
             id=msg_id,
             conversation_id=conversation_id,
@@ -327,17 +377,21 @@ class Storage:
             approx_tokens=tokens,
             created_at=now,
             meta_json=meta_json,
+            reasoning=reasoning,
         )
 
     def get_messages(self, conversation_id: str) -> List[MessageRecord]:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT id, conversation_id, role, content, model_id, routing_role,
-                       routing_reason, duration_ms, approx_tokens, meta_json, created_at
-                FROM messages
-                WHERE conversation_id = ?
-                ORDER BY id ASC
+                SELECT m.id, m.conversation_id, m.role, m.content, m.model_id,
+                       m.routing_role, m.routing_reason, m.duration_ms,
+                       m.approx_tokens, m.meta_json, m.created_at,
+                       COALESCE(r.reasoning, '') AS reasoning
+                FROM messages m
+                LEFT JOIN message_reasoning r ON r.message_id = m.id
+                WHERE m.conversation_id = ?
+                ORDER BY m.id ASC
                 """,
                 (conversation_id,),
             ).fetchall()
@@ -354,6 +408,7 @@ class Storage:
                 approx_tokens=int(r["approx_tokens"]),
                 created_at=r["created_at"],
                 meta_json=r["meta_json"],
+                reasoning=r["reasoning"] or "",
             )
             for r in rows
         ]

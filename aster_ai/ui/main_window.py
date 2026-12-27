@@ -8,8 +8,8 @@ import time
 import traceback
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import Qt, QThread, QTimer, QEvent, Signal, Slot
+from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -43,7 +45,7 @@ from .chat_widget import ChatTranscriptView, MessageBubble
 from .core_widget import AICoreWidget
 from .dialogs import MemoryDialog, PermissionDialog, SettingsDialog
 from .telemetry_widget import TelemetryWidget
-from .theme import build_stylesheet, get_theme
+from .theme import THEMES, build_stylesheet, get_theme
 
 logger = logging.getLogger(__name__)
 
@@ -145,10 +147,15 @@ class _InferenceWorker(QThread):
         self.discovered_models = list(discovered_models)
         self.stop_event = stop_event
         self.voice_interaction = voice_interaction
+        self._reasoning_parts: List[str] = []
 
         # Synchronization for explicit user permission dialog on main thread
         self._approval_event = threading.Event()
         self._approval_result = False
+
+    @property
+    def reasoning_text(self) -> str:
+        return "".join(self._reasoning_parts)
 
     def set_approval(self, approved: bool) -> None:
         self._approval_result = bool(approved)
@@ -302,11 +309,13 @@ class _InferenceWorker(QThread):
 
             def _on_reasoning(_r: str) -> None:
                 nonlocal reasoning_shown
+                if _r:
+                    self._reasoning_parts.append(_r)
                 self.reasoning_received.emit(_r)
                 if not reasoning_shown:
                     reasoning_shown = True
                     self.state_changed.emit(
-                        "thinking", f"Reasoning ({decision.model_id.split('/')[-1]})..."
+                        "reasoning", f"Reasoning ({decision.model_id.split('/')[-1]})..."
                     )
 
             preference_map = (
@@ -427,7 +436,7 @@ class AsterMainWindow(QMainWindow):
 
         self.storage = Storage()
         self.config: AppConfig = self.storage.load_config()
-        self.theme = get_theme(self.config.theme)
+        self.theme = get_theme(self.config.theme, self.config.custom_accent_color)
 
         self.client = LMStudioClient(
             base_url=self.config.lm_studio_url,
@@ -460,10 +469,21 @@ class AsterMainWindow(QMainWindow):
         self._close_poll_timer.setSingleShot(True)
         self._close_poll_timer.timeout.connect(self._poll_shutdown)
         self._pending_stream_text = ""
+        self._generation_conv_id: Optional[str] = None
+        self._generation_in_progress = False
+        self._generation_response_text = ""
+        self._generation_reasoning_text = ""
 
         self._build_ui()
+        self.core_widget.set_particle_settings(self.config.particle_count, self.config.particle_size,
+            self.config.particle_glow, self.config.particle_rotation_speed, self.config.animation_fps)
+        self.core_widget.set_transition_settings(self.config.animation_transition_ms, self.config.animation_reduced_motion)
+        self.core_widget.set_audio_reactivity_settings(self.config.audio_reactivity_enabled,
+            self.config.microphone_sensitivity, self.config.audio_animation_intensity, self.config.audio_smoothing_ms)
+        self.core_widget.set_audio_input_provider(self.voice.get_audio_amplitude)
+        self.core_widget.activity_changed.connect(self._on_core_activity_changed)
+        self.core_widget.set_state("startup", "Starting local neural core…")
         self._animation_pressure = PressureHysteresis(clear_samples=5)
-        self._voice_events.stt_level.connect(self.core_widget.set_audio_level)
         self._voice_events.stt_result.connect(self._on_stt_result)
         self._voice_events.stt_error.connect(self._on_stt_error)
         self._voice_events.stt_stage.connect(self._on_voice_stage)
@@ -479,21 +499,31 @@ class AsterMainWindow(QMainWindow):
         self._apply_theme(self.config.theme)
         self._load_conversation_list()
         self._ensure_initial_conversation()
+        self._interface_mode = "standard"
+        self._pre_immersive_mode = "standard"
+        self._set_interface_mode(self.config.interface_mode, persist=False)
 
         # Start real hardware monitor & poll UI smoothly at 1 Hz
         self.monitor.start()
         self._telemetry_timer = QTimer(self)
         self._telemetry_timer.setInterval(1000)
         self._telemetry_timer.timeout.connect(self._refresh_telemetry)
-        self._telemetry_timer.start()
+        # Started by showEvent and paused while hidden/minimized.
 
-        # Auto-discover LM Studio models on startup
-        QTimer.singleShot(250, self.refresh_models)
+        # Auto-discover LM Studio models on startup (owned timer so shutdown can cancel it)
+        self._startup_discovery_timer = QTimer(self)
+        self._startup_discovery_timer.setSingleShot(True)
+        self._startup_discovery_timer.timeout.connect(self.refresh_models)
+        self._startup_discovery_timer.start(250)
 
         # Shortcuts
         QShortcut(QKeySequence("Ctrl+N"), self, self.new_conversation)
         QShortcut(QKeySequence("Ctrl+,"), self, self.open_settings)
         QShortcut(QKeySequence("Ctrl+Shift+S"), self, self.summarize_conversation)
+        self._shortcut_f11 = QShortcut(QKeySequence("F11"), self)
+        self._shortcut_f11.activated.connect(self.toggle_fullscreen)
+        self._shortcut_escape = QShortcut(QKeySequence("Escape"), self)
+        self._shortcut_escape.activated.connect(self.exit_fullscreen_or_immersive)
 
     # ── UI Construction ──────────────────────────────────────────────────────
 
@@ -505,14 +535,21 @@ class AsterMainWindow(QMainWindow):
         main_v.setSpacing(0)
 
         main_v.addWidget(self._build_header_bar())
-
-        body_h = QHBoxLayout()
-        body_h.setContentsMargins(0, 0, 0, 0)
-        body_h.setSpacing(0)
-        body_h.addWidget(self._build_sidebar())
-        body_h.addWidget(self._build_center_stage(), 1)
-        body_h.addWidget(self._build_inspector())
-        main_v.addLayout(body_h, 1)
+        self.content_stack = QStackedWidget(root)
+        self.standard_page = QWidget(self.content_stack)
+        self.standard_layout = QHBoxLayout(self.standard_page)
+        self.standard_layout.setContentsMargins(0, 0, 0, 0)
+        self.standard_layout.setSpacing(0)
+        self.sidebar_panel = self._build_sidebar()
+        self.center_stage = self._build_center_stage()
+        self.inspector_panel = self._build_inspector()
+        self.standard_layout.addWidget(self.sidebar_panel)
+        self.standard_layout.addWidget(self.center_stage, 1)
+        self.standard_layout.addWidget(self.inspector_panel)
+        self.immersive_page = self._build_immersive_view()
+        self.content_stack.addWidget(self.standard_page)
+        self.content_stack.addWidget(self.immersive_page)
+        main_v.addWidget(self.content_stack, 1)
 
     def _build_header_bar(self) -> QFrame:
         bar = QFrame()
@@ -540,29 +577,37 @@ class AsterMainWindow(QMainWindow):
         self.lbl_route_pill.setObjectName("Badge")
         layout.addWidget(self.lbl_route_pill)
 
-        btn_refresh = QPushButton("Refresh")
-        btn_refresh.setObjectName("IconBtn")
-        btn_refresh.setToolTip("Re-discover models from LM Studio API")
-        btn_refresh.clicked.connect(self.refresh_models)
-        layout.addWidget(btn_refresh)
+        self.btn_header_refresh = QPushButton("Refresh")
+        self.btn_header_refresh.setObjectName("IconBtn")
+        self.btn_header_refresh.setToolTip("Re-discover models from LM Studio API")
+        self.btn_header_refresh.clicked.connect(self.refresh_models)
+        layout.addWidget(self.btn_header_refresh)
 
-        btn_memory = QPushButton("Memory")
-        btn_memory.setObjectName("IconBtn")
-        btn_memory.setToolTip("Open local semantic memory vault")
-        btn_memory.clicked.connect(self.open_memory_dialog)
-        layout.addWidget(btn_memory)
+        self.btn_header_memory = QPushButton("Memory")
+        self.btn_header_memory.setObjectName("IconBtn")
+        self.btn_header_memory.setToolTip("Open local semantic memory vault")
+        self.btn_header_memory.clicked.connect(self.open_memory_dialog)
+        layout.addWidget(self.btn_header_memory)
 
-        self.btn_theme = QPushButton("ULTRON" if self.config.theme == "jarvis" else "JARVIS")
+        self.btn_theme = QPushButton("Theme")
         self.btn_theme.setObjectName("ThemeBtn")
-        self.btn_theme.setToolTip("Switch between JARVIS (Blue) and Ultron (Red) themes")
+        self.btn_theme.setToolTip("Cycle through the four built-in themes")
         self.btn_theme.clicked.connect(self.toggle_theme)
         layout.addWidget(self.btn_theme)
 
-        btn_settings = QPushButton("Settings")
-        btn_settings.setObjectName("IconBtn")
-        btn_settings.setToolTip("Open application settings and voice diagnostics")
-        btn_settings.clicked.connect(self.open_settings)
-        layout.addWidget(btn_settings)
+        self.cb_interface_mode = QComboBox()
+        for label, value in (("Standard", "standard"), ("Compact", "compact"), ("Immersive", "immersive")):
+            self.cb_interface_mode.addItem(label, value)
+        self.cb_interface_mode.setAccessibleName("Interface mode")
+        self.cb_interface_mode.setToolTip("Choose Standard, Compact or Immersive layout. F11 toggles fullscreen.")
+        self.cb_interface_mode.currentIndexChanged.connect(self._on_interface_mode_selected)
+        layout.addWidget(self.cb_interface_mode)
+
+        self.btn_header_settings = QPushButton("Settings")
+        self.btn_header_settings.setObjectName("IconBtn")
+        self.btn_header_settings.setToolTip("Open application settings and voice diagnostics")
+        self.btn_header_settings.clicked.connect(self.open_settings)
+        layout.addWidget(self.btn_header_settings)
 
         return bar
 
@@ -571,6 +616,7 @@ class AsterMainWindow(QMainWindow):
         panel.setObjectName("SidePanel")
         panel.setFixedWidth(240)
         layout = QVBoxLayout(panel)
+        self.sidebar_layout = layout
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
 
@@ -603,21 +649,73 @@ class AsterMainWindow(QMainWindow):
         actions.addWidget(btn_del)
         layout.addLayout(actions)
 
+        # Keep the assistant core in the left column below conversation history,
+        # leaving the central transcript and full-width input dock unobstructed.
+        self.core_widget = AICoreWidget(self.theme, panel)
+        self.core_widget.setMinimumSize(216, 210)
+        self.core_widget.setMaximumHeight(236)
+        layout.addWidget(self.core_widget, 0, Qt.AlignHCenter)
+
         return panel
+
+    def _build_immersive_view(self) -> QFrame:
+        page = QFrame()
+        page.setObjectName("ImmersivePage")
+        self.immersive_layout = QVBoxLayout(page)
+        self.immersive_layout.setContentsMargins(22, 12, 22, 12)
+        self.immersive_layout.setSpacing(8)
+
+        self.lbl_immersive_activity = QLabel("Starting local neural core…")
+        self.lbl_immersive_activity.setObjectName("SectionTitle")
+        self.lbl_immersive_activity.setAlignment(Qt.AlignCenter)
+        self.immersive_layout.addWidget(self.lbl_immersive_activity)
+
+        self.immersive_core_slot = QWidget(page)
+        self.immersive_core_layout = QHBoxLayout(self.immersive_core_slot)
+        self.immersive_core_layout.setContentsMargins(0, 0, 0, 0)
+        self.immersive_layout.addWidget(self.immersive_core_slot, 1)
+
+        info_row = QHBoxLayout()
+        self.lbl_immersive_transcript = QLabel("Latest input: No prompt yet")
+        self.lbl_immersive_transcript.setObjectName("Badge")
+        self.lbl_immersive_transcript.setWordWrap(True)
+        self.lbl_immersive_transcript.setTextFormat(Qt.PlainText)
+        info_row.addWidget(self.lbl_immersive_transcript, 1)
+        self.txt_immersive_response = QPlainTextEdit()
+        self.txt_immersive_response.setReadOnly(True)
+        self.txt_immersive_response.setPlaceholderText("Latest assistant response appears here")
+        self.txt_immersive_response.setMaximumHeight(112)
+        self.txt_immersive_response.setMinimumWidth(260)
+        info_row.addWidget(self.txt_immersive_response, 2)
+        self.immersive_layout.addLayout(info_row)
+
+        telemetry_row = QHBoxLayout()
+        telemetry_row.addStretch(1)
+        self.btn_immersive_telemetry = QPushButton("Show system telemetry")
+        self.btn_immersive_telemetry.setCheckable(True)
+        self.btn_immersive_telemetry.toggled.connect(self._toggle_immersive_telemetry)
+        telemetry_row.addWidget(self.btn_immersive_telemetry)
+        self.immersive_layout.addLayout(telemetry_row)
+        self.immersive_telemetry_panel = QFrame(page)
+        self.immersive_telemetry_panel.setObjectName("Card")
+        self.immersive_telemetry_layout = QVBoxLayout(self.immersive_telemetry_panel)
+        self.immersive_telemetry_layout.setContentsMargins(8, 6, 8, 6)
+        self.immersive_telemetry_panel.setVisible(False)
+        self.immersive_layout.addWidget(self.immersive_telemetry_panel)
+        return page
 
     def _build_center_stage(self) -> QWidget:
         center = QWidget()
         layout = QVBoxLayout(center)
+        self.center_layout = layout
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-
-        self.core_widget = AICoreWidget(self.theme)
-        layout.addWidget(self.core_widget)
 
         self.chat_view = ChatTranscriptView(self.theme)
         layout.addWidget(self.chat_view, 1)
 
         dock_wrap = QWidget()
+        self.dock_wrap = dock_wrap
         dock_wrap_l = QVBoxLayout(dock_wrap)
         dock_wrap_l.setContentsMargins(16, 6, 16, 14)
         dock_wrap_l.setSpacing(6)
@@ -698,6 +796,7 @@ class AsterMainWindow(QMainWindow):
         panel.setObjectName("InspectorPanel")
         panel.setFixedWidth(285)
         layout = QVBoxLayout(panel)
+        self.inspector_layout = layout
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
@@ -758,27 +857,213 @@ class AsterMainWindow(QMainWindow):
 
         return panel
 
+    @Slot(str, str)
+    def _on_core_activity_changed(self, state: str, subtitle: str) -> None:
+        label = AICoreWidget.STATE_LABELS.get(state, state.upper())
+        text = f"{label}  ·  {subtitle}"
+        if text != getattr(self, "_last_immersive_activity", None):
+            self._last_immersive_activity = text
+            self.lbl_immersive_activity.setText(text)
+
+    def _move_core_to_immersive(self) -> None:
+        if self.core_widget.parentWidget() is self.immersive_core_slot:
+            return
+        self.sidebar_layout.removeWidget(self.core_widget)
+        self.core_widget.setParent(self.immersive_core_slot)
+        # A small minimum prevents the layout from collapsing the widget to 0×0
+        # on short windows while still allowing the core to shrink below the
+        # sidebar's fixed 236 px height so the transcript and dock stay visible.
+        self.core_widget.setMinimumSize(120, 120)
+        self.core_widget.setMaximumSize(560, 560)
+        self.core_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        # Do NOT pass Qt.AlignCenter to addWidget: an alignment flag overrides
+        # the Expanding size policy and collapses the widget to its sizeHint,
+        # making the core invisible.  The core's paintEvent draws its dot matrix
+        # centred within whatever space the layout grants it.
+        self.immersive_core_layout.addWidget(self.core_widget, 1)
+
+    def _move_core_to_sidebar(self) -> None:
+        if self.core_widget.parentWidget() is self.sidebar_panel:
+            return
+        self.immersive_core_layout.removeWidget(self.core_widget)
+        self.core_widget.setParent(self.sidebar_panel)
+        self.core_widget.setMinimumSize(216, 210)
+        self.core_widget.setMaximumHeight(236)
+        self.core_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.sidebar_layout.addWidget(self.core_widget, 0, Qt.AlignHCenter)
+
+    def _move_dock_to_immersive(self) -> None:
+        if self.dock_wrap.parentWidget() is self.immersive_page:
+            return
+        self.center_layout.removeWidget(self.dock_wrap)
+        self.dock_wrap.setParent(self.immersive_page)
+        self.immersive_layout.addWidget(self.dock_wrap)
+
+    def _move_dock_to_center(self) -> None:
+        if self.dock_wrap.parentWidget() is self.center_stage:
+            return
+        self.immersive_layout.removeWidget(self.dock_wrap)
+        self.dock_wrap.setParent(self.center_stage)
+        self.center_layout.addWidget(self.dock_wrap)
+
+    def _move_telemetry_to_immersive(self) -> None:
+        if self.telemetry.parentWidget() is self.immersive_telemetry_panel:
+            return
+        self.inspector_layout.removeWidget(self.telemetry)
+        self.telemetry.setParent(self.immersive_telemetry_panel)
+        self.immersive_telemetry_layout.addWidget(self.telemetry)
+
+    def _move_telemetry_to_inspector(self) -> None:
+        if self.telemetry.parentWidget() is self.inspector_panel:
+            return
+        self.immersive_telemetry_layout.removeWidget(self.telemetry)
+        self.telemetry.setParent(self.inspector_panel)
+        self.inspector_layout.insertWidget(0, self.telemetry)
+
+    def _on_interface_mode_selected(self, _index: int) -> None:
+        mode = str(self.cb_interface_mode.currentData() or "standard")
+        self._set_interface_mode(mode, persist=True)
+
+    def _set_interface_mode(self, mode: str, persist: bool = True) -> None:
+        mode = mode if mode in ("standard", "compact", "immersive") else "standard"
+        previous = getattr(self, "_interface_mode", "standard")
+        if mode == "immersive" and previous != "immersive":
+            self._pre_immersive_mode = previous
+
+        if previous == "immersive" and mode != "immersive":
+            self._move_core_to_sidebar()
+            self._move_dock_to_center()
+            if self.telemetry.parentWidget() is self.immersive_telemetry_panel:
+                self._move_telemetry_to_inspector()
+
+        if mode == "immersive":
+            self._move_core_to_immersive()
+            self._move_dock_to_immersive()
+            self.content_stack.setCurrentWidget(self.immersive_page)
+            if self.config.immersive_telemetry_expanded:
+                self._move_telemetry_to_immersive()
+            self.immersive_telemetry_panel.setVisible(self.config.immersive_telemetry_expanded)
+            self.btn_immersive_telemetry.blockSignals(True)
+            self.btn_immersive_telemetry.setChecked(self.config.immersive_telemetry_expanded)
+            self.btn_immersive_telemetry.setText(
+                "Hide system telemetry" if self.config.immersive_telemetry_expanded else "Show system telemetry"
+            )
+            self.btn_immersive_telemetry.blockSignals(False)
+        else:
+            self.content_stack.setCurrentWidget(self.standard_page)
+            compact = mode == "compact"
+            self.sidebar_panel.setFixedWidth(184 if compact else 240)
+            if compact:
+                self.core_widget.setMinimumSize(152, 164)
+                self.core_widget.setMaximumHeight(184)
+            else:
+                self.core_widget.setMinimumSize(216, 210)
+                self.core_widget.setMaximumHeight(236)
+            self.inspector_panel.setVisible(not compact)
+
+        immersive = mode == "immersive"
+        self.btn_header_refresh.setVisible(not immersive)
+        self.btn_header_memory.setVisible(not immersive)
+        self.lbl_route_pill.setVisible(not immersive)
+        index = self.cb_interface_mode.findData(mode)
+        if index >= 0 and self.cb_interface_mode.currentIndex() != index:
+            self.cb_interface_mode.blockSignals(True)
+            self.cb_interface_mode.setCurrentIndex(index)
+            self.cb_interface_mode.blockSignals(False)
+        self._interface_mode = mode
+        self.config.interface_mode = mode
+        self._sync_immersive_snapshot()
+        if persist:
+            self.storage.save_config(self.config)
+
+    def _toggle_immersive_telemetry(self, expanded: bool) -> None:
+        self.config.immersive_telemetry_expanded = bool(expanded)
+        self.immersive_telemetry_panel.setVisible(bool(expanded))
+        if expanded and self._interface_mode == "immersive":
+            self._move_telemetry_to_immersive()
+        elif not expanded and self.telemetry.parentWidget() is self.immersive_telemetry_panel:
+            self._move_telemetry_to_inspector()
+        self.btn_immersive_telemetry.setText("Hide system telemetry" if expanded else "Show system telemetry")
+        self.storage.save_config(self.config)
+
+    def _set_immersive_prompt(self, text: str, *, voice: bool = False) -> None:
+        """Render the submitted user prompt in the Immersive message display."""
+        if not hasattr(self, "lbl_immersive_transcript"):
+            return
+        label = self.lbl_immersive_transcript
+        label.setTextFormat(Qt.PlainText)
+        if not text:
+            label.setText("Latest input: No prompt yet")
+            return
+        prefix = "Voice transcript" if voice else "Latest input"
+        label.setText(f"{prefix}: {text[:700]}")
+
+    def _sync_immersive_snapshot(self) -> None:
+        """Synchronize Immersive displays with the active conversation without adding messages."""
+        if not hasattr(self, "txt_immersive_response"):
+            return
+        messages = []
+        if self._current_conv_id:
+            try:
+                messages = self.storage.get_messages(self._current_conv_id)
+            except Exception:
+                messages = []
+        last_user = next((message.content for message in reversed(messages) if message.role == "user"), "")
+        last_assistant = next((message.content for message in reversed(messages) if message.role == "assistant"), "")
+        self._set_immersive_prompt(last_user)
+        # Keep an in-flight streamed response while it belongs to the displayed
+        # conversation; switching conversations must not leak it into another session.
+        if (
+            getattr(self, "_generation_in_progress", False)
+            and getattr(self, "_generation_conv_id", None) == self._current_conv_id
+        ):
+            self.txt_immersive_response.setPlainText(
+                getattr(self, "_generation_response_text", "")
+            )
+        else:
+            self.txt_immersive_response.setPlainText(last_assistant)
+
+    def toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def exit_fullscreen_or_immersive(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+        elif self._interface_mode == "immersive":
+            restore = self._pre_immersive_mode if self._pre_immersive_mode in ("standard", "compact") else "standard"
+            self._set_interface_mode(restore, persist=True)
+
     # ── Theme ────────────────────────────────────────────────────────────────
 
     def _apply_theme(self, theme_name: str) -> None:
-        self.theme = get_theme(theme_name)
+        self.theme = get_theme(theme_name, self.config.custom_accent_color)
         self.config.theme = self.theme.key
-        self.setStyleSheet(build_stylesheet(self.theme))
+        self.setStyleSheet(build_stylesheet(self.theme, self.config.interface_corner_radius))
         self.core_widget.set_theme(self.theme)
+        self.core_widget.set_appearance_settings(self.config.core_glow_intensity)
         self.telemetry.set_theme(self.theme)
         self.chat_view.set_theme(self.theme)
-        self.btn_theme.setText("ULTRON" if self.theme.key == "jarvis" else "JARVIS")
+        keys = tuple(THEMES)
+        next_theme = THEMES[keys[(keys.index(self.theme.key) + 1) % len(keys)]]
+        self.btn_theme.setText(f"Next: {next_theme.display_name}")
+        self.btn_theme.setToolTip(f"Switch to the {next_theme.display_name} theme")
         self._refresh_telemetry()
 
     def toggle_theme(self) -> None:
-        nxt = "ultron" if self.theme.key == "jarvis" else "jarvis"
+        keys = tuple(THEMES)
+        nxt = keys[(keys.index(self.theme.key) + 1) % len(keys)]
         self._apply_theme(nxt)
         self.storage.save_config(self.config)
-        self._log_activity(f"Theme switched to {nxt.upper()}.")
+        self._log_activity(f"Theme switched to {self.theme.display_name}.")
 
     # ── Discovery & Telemetry ────────────────────────────────────────────────
 
     def refresh_models(self) -> None:
+        if self._closing:
+            return
         if self._discovery_worker and self._discovery_worker.isRunning():
             return
         self.lbl_conn.setText("● PROBING")
@@ -787,12 +1072,14 @@ class AsterMainWindow(QMainWindow):
         self._discovery_worker.start()
 
     def _on_models_discovered(self, models: list, error: str) -> None:
+        if self._closing:
+            return
         if error:
             self.lbl_conn.setText("● OFFLINE")
             self.lbl_conn.setStyleSheet(f"color: {self.theme.danger};")
             self.lbl_active_model.setText("MODEL: LM STUDIO UNREACHABLE")
             self.lbl_models_summary.setText(error)
-            self.core_widget.set_state("error", "Start LM Studio on port 1235")
+            self.core_widget.set_state("offline", "Start LM Studio on port 1235")
             self._log_activity(f"Discovery failed: {error}")
             return
 
@@ -915,13 +1202,48 @@ class AsterMainWindow(QMainWindow):
         self.config.reasoning_text_preferences[model_id] = str(self.cb_reasoning_text.currentData() or "auto")
         self.storage.save_config(self.config)
 
+    def _set_telemetry_active(self, active: bool) -> None:
+        # Only the visual telemetry UI refresh is suspended while hidden/minimized.
+        # HardwareMonitor keeps polling CPU/RAM/GPU metrics so memory safety checks
+        # and the get_system_status tool always see fresh system metrics.
+        timer = getattr(self, "_telemetry_timer", None)
+        if timer is not None:
+            if active and not timer.isActive():
+                timer.start()
+            elif not active and timer.isActive():
+                timer.stop()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self.isMinimized():
+            self._set_telemetry_active(True)
+            if hasattr(self, "monitor") and hasattr(self, "telemetry"):
+                self._refresh_telemetry()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._set_telemetry_active(False)
+        super().hideEvent(event)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        if event.type() == QEvent.WindowStateChange:
+            if self.isMinimized():
+                self._set_telemetry_active(False)
+            elif self.isVisible():
+                self._set_telemetry_active(True)
+                if hasattr(self, "monitor") and hasattr(self, "telemetry"):
+                    self._refresh_telemetry()
+        super().changeEvent(event)
+
     def _refresh_telemetry(self) -> None:
         stats = self.monitor.snapshot()
-        self.telemetry.update_stats(stats)
+        # Skip hidden telemetry widgets (Compact/Immersive); initial pre-show refresh still populates it.
+        if self.telemetry.isVisible() or not self.isVisible():
+            self.telemetry.update_stats(stats)
+        DIAGNOSTICS.update(app_cpu_percent=stats.app_cpu_percent, app_ram_mb=stats.app_ram_mb)
         memory_pressure = stats.ram_total_gb > 0 and (stats.ram_total_gb - stats.ram_used_gb) < self.config.ram_headroom_gb
         hot = thermal_pressure(temperature_readings(), self.config.thermal_warning_c)
         throttled = self._animation_pressure.update(memory_pressure or hot)
-        profile_rate = {"eco": 10, "balanced": 20, "performance": 30}.get(self.config.performance_profile, 20)
+        profile_rate = self.config.animation_fps
         self.core_widget.set_refresh_rate(5 if throttled else profile_rate)
 
     def summarize_conversation(self) -> None:
@@ -930,7 +1252,7 @@ class AsterMainWindow(QMainWindow):
             self.core_widget.set_state("thinking", "Cancelling summarization…")
             return
         model_id = self._reasoning_model_id()
-        if self._worker and self._worker.isRunning():
+        if self._is_generation_active():
             QMessageBox.information(self, "Summarize Conversation", "Wait for the current text or voice inference to finish first."); return
         if not model_id or not self._current_conv_id:
             QMessageBox.information(self, "Summarize Conversation", "Select an active conversation and model first."); return
@@ -949,14 +1271,55 @@ class AsterMainWindow(QMainWindow):
         else:
             self.new_conversation()
 
+    def _is_generation_active(self) -> bool:
+        return bool(
+            getattr(self, "_generation_in_progress", False)
+            or (self._worker is not None and self._worker.isRunning())
+        )
+
+    def _is_viewing_generation(self) -> bool:
+        return bool(
+            getattr(self, "_generation_in_progress", False)
+            and getattr(self, "_generation_conv_id", None)
+            and self._generation_conv_id == self._current_conv_id
+        )
+
+    def _active_bubble_valid(self) -> bool:
+        bubble = self._active_bubble
+        if bubble is None:
+            return False
+        try:
+            return bubble in self.chat_view._bubbles
+        except RuntimeError:
+            return False
+
+    def _reset_generation_state(self) -> None:
+        self._generation_in_progress = False
+        self._generation_conv_id = None
+        self._generation_response_text = ""
+        self._generation_reasoning_text = ""
+        self._pending_stream_text = ""
+        self._active_bubble = None
+
     def _load_conversation_list(self) -> None:
         query = self.ed_search.text().strip() if hasattr(self, "ed_search") else ""
         convs = self.storage.list_conversations(search=query)
+        processing_id = (
+            self._generation_conv_id
+            if getattr(self, "_generation_in_progress", False)
+            else None
+        )
         self.conv_list.blockSignals(True)
         self.conv_list.clear()
         for c in convs:
-            item = QListWidgetItem(f"{c.title}  ({c.message_count})")
+            is_processing = bool(processing_id and c.id == processing_id)
+            label = f"{c.title}  ({c.message_count})"
+            if is_processing:
+                label += "  ⏳"
+            item = QListWidgetItem(label)
             item.setData(Qt.UserRole, c.id)
+            if is_processing:
+                item.setToolTip("Generation in progress")
             self.conv_list.addItem(item)
             if c.id == self._current_conv_id:
                 self.conv_list.setCurrentItem(item)
@@ -965,10 +1328,12 @@ class AsterMainWindow(QMainWindow):
     def new_conversation(self) -> None:
         conv = self.storage.create_conversation("New Session")
         self._current_conv_id = conv.id
+        self._active_bubble = None
         self.chat_view.clear_messages()
         self.ctx_bar.setValue(0)
         self.lbl_ctx_inline.setText(f"CTX 0 / {self.config.context_length}")
         self._load_conversation_list()
+        self._sync_immersive_snapshot()
         self.input_box.setFocus()
 
     def _on_conv_selected(self, item: QListWidgetItem) -> None:
@@ -977,6 +1342,7 @@ class AsterMainWindow(QMainWindow):
             self._open_conversation(cid)
 
     def _open_conversation(self, conv_id: str) -> None:
+        self._active_bubble = None
         self._current_conv_id = conv_id
         self.chat_view.clear_messages()
         msgs = self.storage.get_messages(conv_id)
@@ -989,12 +1355,23 @@ class AsterMainWindow(QMainWindow):
                 routing_label=m.routing_role,
                 routing_reason=m.routing_reason,
                 duration_ms=m.duration_ms,
+                reasoning=getattr(m, "reasoning", ""),
             )
             total_tok += m.approx_tokens
+        if self._is_viewing_generation() and self.storage.get_conversation(conv_id):
+            # Reattach the live assistant response and reasoning when returning to the
+            # originating session while background generation is still in progress.
+            self._pending_stream_text = ""
+            self._active_bubble = self.chat_view.add_message(
+                "assistant",
+                self._generation_response_text,
+                reasoning=self._generation_reasoning_text,
+            )
         self.ctx_bar.setMaximum(self.config.context_length)
         self.ctx_bar.setValue(min(total_tok, self.config.context_length))
         self.lbl_ctx_inline.setText(f"CTX ~{total_tok} / {self.config.context_length}")
         self._load_conversation_list()
+        self._sync_immersive_snapshot()
 
     def _rename_current_conversation(self) -> None:
         if not self._current_conv_id:
@@ -1010,6 +1387,7 @@ class AsterMainWindow(QMainWindow):
     def _delete_current_conversation(self) -> None:
         if not self._current_conv_id:
             return
+        deleting_id = self._current_conv_id
         reply = QMessageBox.question(
             self,
             "Delete Session",
@@ -1017,8 +1395,17 @@ class AsterMainWindow(QMainWindow):
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
-            self.storage.delete_conversation(self._current_conv_id)
-            self._current_conv_id = None
+            if (
+                getattr(self, "_generation_in_progress", False)
+                and self._generation_conv_id == deleting_id
+            ):
+                # Cancel the background generation and detach its UI bubble; the
+                # completion handler will discard the result once the worker exits.
+                self._stop_event.set()
+                self._active_bubble = None
+            self.storage.delete_conversation(deleting_id)
+            if self._current_conv_id == deleting_id:
+                self._current_conv_id = None
             self._ensure_initial_conversation()
             self._load_conversation_list()
 
@@ -1036,7 +1423,7 @@ class AsterMainWindow(QMainWindow):
         if self._summary_worker and self._summary_worker.isRunning():
             QMessageBox.information(self, "Inference busy", "Conversation summarization is active; wait or cancel it before starting inference.")
             return
-        if self._worker and self._worker.isRunning():
+        if self._is_generation_active():
             return
         prompt = self.input_box.toPlainText().strip()
         if not prompt:
@@ -1044,28 +1431,36 @@ class AsterMainWindow(QMainWindow):
         if not self._current_conv_id:
             self.new_conversation()
         assert self._current_conv_id is not None
+        origin_conv_id = self._current_conv_id
 
         self.input_box.clear()
         self.voice.stop_speaking()
 
         # Auto-title new session from first prompt
-        conv = self.storage.get_conversation(self._current_conv_id)
+        conv = self.storage.get_conversation(origin_conv_id)
         if conv and conv.title == "New Session" and conv.message_count == 0:
             auto_title = prompt[:38].strip() + ("…" if len(prompt) > 38 else "")
-            self.storage.rename_conversation(self._current_conv_id, auto_title)
+            self.storage.rename_conversation(origin_conv_id, auto_title)
 
-        self.storage.add_message(self._current_conv_id, "user", prompt)
+        self.storage.add_message(origin_conv_id, "user", prompt)
         self.chat_view.add_message("user", prompt)
-        self._load_conversation_list()
+        self._set_immersive_prompt(prompt, voice=self._voice_generating)
+        self.txt_immersive_response.clear()
 
+        self._generation_conv_id = origin_conv_id
+        self._generation_in_progress = True
+        self._generation_response_text = ""
+        self._generation_reasoning_text = ""
+        self._pending_stream_text = ""
         self._active_bubble = self.chat_view.add_message("assistant", "")
+        self._load_conversation_list()
         self._stop_event.clear()
         self.btn_send.setText("STOP")
         self.btn_send.setObjectName("DangerBtn")
         self.btn_send.setStyle(self.btn_send.style())
-        self.core_widget.set_state("thinking", "Routing prompt...")
+        self.core_widget.set_state("processing", "Routing prompt...")
         if self._voice_generating:
-            self.core_widget.set_state("thinking", "Generating response...")
+            self.core_widget.set_state("processing", "Preparing voice response...")
 
         self._worker = _InferenceWorker(
             config=self.config,
@@ -1074,7 +1469,7 @@ class AsterMainWindow(QMainWindow):
             storage=self.storage,
             memory=self.memory,
             tools=self.tools,
-            conversation_id=self._current_conv_id,
+            conversation_id=origin_conv_id,
             user_prompt=prompt,
             discovered_models=self._models,
             stop_event=self._stop_event,
@@ -1121,7 +1516,7 @@ class AsterMainWindow(QMainWindow):
                 self._worker.set_approval(False)
             return
         dlg = PermissionDialog(req, self.theme, self)
-        dlg.setStyleSheet(build_stylesheet(self.theme))
+        dlg.setStyleSheet(build_stylesheet(self.theme, self.config.interface_corner_radius))
         approved = dlg.exec() == PermissionDialog.Accepted
         if self._worker:
             self._worker.set_approval(approved)
@@ -1136,39 +1531,63 @@ class AsterMainWindow(QMainWindow):
             self._worker.set_approval(approved)
 
     def _on_tool_result_ready(self, tool_name: str, output: str) -> None:
-        self.chat_view.add_message("tool", output, model_id=tool_name, routing_label="Tool Output")
-        if self._current_conv_id:
+        if self._closing:
+            return
+        origin_id = self._generation_conv_id
+        if not origin_id:
+            return
+        if self.storage.get_conversation(origin_id):
             self.storage.add_message(
-                self._current_conv_id,
+                origin_id,
                 "tool",
                 f"[{tool_name}] {output}",
                 model_id=tool_name,
                 routing_role="Tool Output",
             )
-        # Re-insert a fresh empty assistant bubble right after tool result for the summary
-        self._active_bubble = self.chat_view.add_message("assistant", "")
+        if origin_id and origin_id == self._current_conv_id:
+            self.chat_view.add_message(
+                "tool", output, model_id=tool_name, routing_label="Tool Output"
+            )
+            # Re-insert a fresh assistant bubble right after tool result for the summary.
+            self._active_bubble = self.chat_view.add_message(
+                "assistant",
+                self._generation_response_text,
+                reasoning=self._generation_reasoning_text,
+            )
+            self._pending_stream_text = ""
+            self._load_conversation_list()
         self._log_activity(f"Tool '{tool_name}' executed.")
 
     @Slot(str)
     def _on_chunk(self, delta: str) -> None:
-        if self._closing:
+        if self._closing or not delta:
             return
         self._pending_stream_text += delta
+        self._generation_response_text += delta
         if not self._stream_flush_timer.isActive():
             self._stream_flush_timer.start()
         self.core_widget.pulse(0.75)
 
     @Slot(str)
     def _on_reasoning_chunk(self, delta: str) -> None:
-        if self._closing:
+        if self._closing or not delta:
             return
-        if self._active_bubble:
+        self._generation_reasoning_text += delta
+        if self._is_viewing_generation() and self._active_bubble_valid():
             self._active_bubble.append_reasoning_text(delta)
 
     def _flush_stream_text(self) -> None:
         pending, self._pending_stream_text = self._pending_stream_text, ""
-        if pending and self._active_bubble and not self._closing:
+        if (
+            pending
+            and not self._closing
+            and self._is_viewing_generation()
+            and self._active_bubble_valid()
+        ):
             self._active_bubble.append_text(pending)
+            self.txt_immersive_response.moveCursor(QTextCursor.End)
+            self.txt_immersive_response.insertPlainText(pending)
+            self.txt_immersive_response.moveCursor(QTextCursor.End)
             self.chat_view.scroll_to_bottom()
 
     def _reset_send_button(self) -> None:
@@ -1188,29 +1607,51 @@ class AsterMainWindow(QMainWindow):
     ) -> None:
         if self._closing:
             return
+        origin_id = self._generation_conv_id
+        visible = bool(origin_id and origin_id == self._current_conv_id)
         self._voice_generating = False
-        self._flush_stream_text()
+        self._pending_stream_text = ""
         self._reset_send_button()
-        if self._active_bubble:
+        bubble = self._active_bubble if self._active_bubble_valid() else None
+        worker_reasoning = getattr(self._worker, "reasoning_text", "") if self._worker else ""
+        reasoning_text = (worker_reasoning or self._generation_reasoning_text).strip()
+        if visible and bubble is not None:
             if not full_text:
-                self._active_bubble.set_text("_(No output returned — generation stopped or empty.)_")
+                bubble.set_text("_(No output returned — generation stopped or empty.)_")
             else:
                 # Replace the streamed preview with the complete canonical response.
-                self._active_bubble.set_text(full_text)
-            self._active_bubble.set_stats(duration_ms, model_id)
-            self._active_bubble = None
+                bubble.set_text(full_text)
+            bubble.set_stats(duration_ms, model_id)
+            bubble.set_reasoning_text(reasoning_text)
+        elif visible and full_text:
+            self.chat_view.add_message(
+                "assistant",
+                full_text,
+                model_id=model_id,
+                routing_label=role_label,
+                routing_reason=reason,
+                duration_ms=duration_ms,
+                reasoning=reasoning_text,
+            )
+        if visible:
+            self.txt_immersive_response.setPlainText(
+                full_text or "_(No output returned — generation stopped or empty.)_"
+            )
 
-        if self._current_conv_id and full_text:
+        origin_exists = bool(origin_id and self.storage.get_conversation(origin_id))
+        if origin_exists and full_text:
             self.storage.add_message(
-                self._current_conv_id,
+                origin_id,
                 "assistant",
                 full_text,
                 model_id=model_id,
                 routing_role=role_label,
                 routing_reason=reason,
                 duration_ms=duration_ms,
+                reasoning=reasoning_text,
             )
-            self._load_conversation_list()
+        self._reset_generation_state()
+        self._load_conversation_list()
 
         self.lbl_mem_status.setText(
             f"Semantic memories: {self.storage.count_memories()} "
@@ -1218,7 +1659,7 @@ class AsterMainWindow(QMainWindow):
         )
         self.core_widget.set_state("idle", f"Completed in {duration_ms / 1000.0:.2f}s")
 
-        if self.config.tts_enabled and full_text:
+        if self.config.tts_enabled and full_text and origin_exists:
             self.voice.speak_async(
                 full_text,
                 rate=self.config.tts_rate,
@@ -1232,18 +1673,29 @@ class AsterMainWindow(QMainWindow):
     def _on_failed(self, err: str) -> None:
         if self._closing:
             return
+        origin_id = self._generation_conv_id
+        visible = bool(origin_id and origin_id == self._current_conv_id)
         self._voice_generating = False
         self._reset_send_button()
-        if self._active_bubble:
-            self._active_bubble.set_text(f"**Error:** {err}")
-            self._active_bubble = None
+        bubble = self._active_bubble if self._active_bubble_valid() else None
+        if visible and bubble is not None:
+            bubble.set_text(f"**Error:** {err}")
+        if visible:
+            self.txt_immersive_response.setPlainText(f"Error: {err}")
+        self._reset_generation_state()
+        self._load_conversation_list()
         self.core_widget.set_state("error", "Local inference error")
+        QTimer.singleShot(2200, self._recover_core_error)
         self._log_activity(f"ERROR: {err}")
+
+    def _recover_core_error(self) -> None:
+        if not self._closing and self.core_widget._state == "error":
+            self.core_widget.set_state("idle", "Ready for another request")
 
     @Slot()
     def _on_tts_started(self) -> None:
         if not self._closing:
-            self.core_widget.set_state("speaking", "Speaking response...")
+            self.core_widget.set_state("speaking", "Speaking response (simulated pulse)...")
 
     @Slot()
     def _on_tts_finished(self) -> None:
@@ -1254,6 +1706,8 @@ class AsterMainWindow(QMainWindow):
     def _on_tts_error(self, message: str) -> None:
         if not self._closing:
             self._log_activity(message)
+            self.core_widget.set_state("error", "Speech playback failed")
+            QTimer.singleShot(2200, self._recover_core_error)
 
     # ── Voice Controls ───────────────────────────────────────────────────────
 
@@ -1302,7 +1756,6 @@ class AsterMainWindow(QMainWindow):
             model_size=self.config.stt_model_size,
             device_name=self.config.stt_input_device or None,
             vad_filter=self.config.stt_vad_enabled,
-            on_level=self._voice_events.stt_level.emit,
             on_result=self._voice_events.stt_result.emit,
             on_error=self._voice_events.stt_error.emit,
             on_stage=self._voice_events.stt_stage.emit,
@@ -1316,6 +1769,8 @@ class AsterMainWindow(QMainWindow):
             return
         key = stage.lower().replace(" ", "_")
         self.core_widget.set_state(key, f"{stage}...")
+        # Voice stages are shown by the activity/core state; keep the Immersive
+        # prompt display intact until a transcription is actually submitted.
         if stage == "Recording":
             self._voice_phase = "recording"
             self.btn_mic.setText("Stop")
@@ -1349,6 +1804,7 @@ class AsterMainWindow(QMainWindow):
             self._log_activity(message)
         elif status == "error":
             self.core_widget.set_state("error", "Voice operation failed")
+            QTimer.singleShot(2200, self._recover_core_error)
             self._log_activity(message)
 
     @Slot(str)
@@ -1356,6 +1812,9 @@ class AsterMainWindow(QMainWindow):
         if self._closing:
             return
         if text:
+            if self._is_generation_active():
+                self._log_activity("Inference busy; wait for the current response to finish.")
+                return
             self._voice_generating = True
             self.input_box.setPlainText(text)
             self.send_message()
@@ -1393,10 +1852,16 @@ class AsterMainWindow(QMainWindow):
 
     def _show_settings_dialog(self) -> None:
         dlg = SettingsDialog(self.config, self._models, self.voice, self.theme, self, client=self.client)
-        dlg.setStyleSheet(build_stylesheet(self.theme))
+        dlg.setStyleSheet(build_stylesheet(get_theme(self.config.theme, self.config.custom_accent_color),
+                                           self.config.interface_corner_radius))
         accepted = dlg.exec() == SettingsDialog.Accepted
         if accepted:
             self.config = dlg.result_config()
+            self.core_widget.set_particle_settings(self.config.particle_count, self.config.particle_size,
+                self.config.particle_glow, self.config.particle_rotation_speed, self.config.animation_fps)
+            self.core_widget.set_transition_settings(self.config.animation_transition_ms, self.config.animation_reduced_motion)
+            self.core_widget.set_audio_reactivity_settings(self.config.audio_reactivity_enabled,
+                self.config.microphone_sensitivity, self.config.audio_animation_intensity, self.config.audio_smoothing_ms)
             self.voice.set_model_paths(self.config.stt_model_paths)
             self.storage.save_config(self.config)
             self.client.update_endpoint(
@@ -1428,7 +1893,7 @@ class AsterMainWindow(QMainWindow):
             on_status=self._log_activity,
             parent=self,
         )
-        dlg.setStyleSheet(build_stylesheet(self.theme))
+        dlg.setStyleSheet(build_stylesheet(self.theme, self.config.interface_corner_radius))
         dlg.exec()
         self._update_model_displays()
 
@@ -1437,6 +1902,9 @@ class AsterMainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._allow_close:
+            self._telemetry_timer.stop()
+            self._stream_flush_timer.stop()
+            self._close_poll_timer.stop()
             self.monitor.stop()
             self.storage.close()
             event.accept()
@@ -1447,6 +1915,9 @@ class AsterMainWindow(QMainWindow):
         self._closing = True
         event.ignore()
         self._stop_event.set()
+        startup_timer = getattr(self, "_startup_discovery_timer", None)
+        if startup_timer is not None:
+            startup_timer.stop()
         if self._worker:
             self._worker.set_approval(False)
         self.voice.shutdown(timeout=0.05)

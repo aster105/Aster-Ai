@@ -66,7 +66,12 @@ class AppConfig:
     """User-editable persistent settings."""
 
     lm_studio_url: str = DEFAULT_LM_STUDIO_URL
-    theme: str = "jarvis"  # "jarvis" (blue) | "ultron" (red)
+    theme: str = "jarvis"  # aster | jarvis | ultron | matrix
+    custom_accent_color: str = ""
+    core_glow_intensity: float = 1.0
+    interface_corner_radius: int = 10
+    interface_mode: str = "standard"  # standard | compact | immersive
+    immersive_telemetry_expanded: bool = False
     context_length: int = DEFAULT_CONTEXT_LENGTH
     max_response_tokens: int = DEFAULT_MAX_TOKENS
     temperature: float = DEFAULT_TEMPERATURE
@@ -96,6 +101,17 @@ class AppConfig:
     memory_selective_index: bool = True
     conversation_auto_summarize: bool = True
     conversation_summary_trigger_ratio: float = 0.78
+    animation_fps: int = 30
+    particle_count: int = 180
+    particle_size: float = 2.0
+    particle_glow: bool = True
+    particle_rotation_speed: float = 24.0
+    animation_transition_ms: int = 500
+    animation_reduced_motion: bool = False
+    audio_reactivity_enabled: bool = True
+    microphone_sensitivity: int = 50
+    audio_animation_intensity: float = 1.0
+    audio_smoothing_ms: int = 120
     unload_embedding_after_use: bool = False
 
     # Safe tool / function-calling settings

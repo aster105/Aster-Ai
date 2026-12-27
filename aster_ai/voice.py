@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import importlib
 import logging
+import math
 import os
 import platform
 import socket
@@ -97,6 +98,9 @@ def detect_voice_capabilities() -> VoiceCapabilities:
 class VoiceEngine:
     """Thread-safe offline TTS/STT; STT never downloads models implicitly."""
 
+    # The current SAPI/pyttsx3 paths expose completion only, not actual output level.
+    playback_amplitude_available = False
+
     def __init__(self) -> None:
         self.capabilities = detect_voice_capabilities()
         self._tts_proc: Optional[subprocess.Popen] = None
@@ -112,6 +116,29 @@ class VoiceEngine:
         self._custom_model_paths: dict[str, Path] = {}
         self._recording_stop = threading.Event()
         self._stt_cancel = threading.Event()
+        self._audio_level_lock = threading.Lock()
+        self._audio_rms = 0.0
+        self._audio_peak = 0.0
+
+    def publish_audio_amplitude(self, rms: float, peak: float) -> None:
+        """Publish only the latest microphone levels; this never retains sample buffers."""
+        try:
+            rms, peak = float(rms), float(peak)
+        except (TypeError, ValueError):
+            rms = peak = 0.0
+        if not (math.isfinite(rms) and math.isfinite(peak)):
+            rms = peak = 0.0
+        rms, peak = max(0.0, min(1.0, rms)), max(0.0, min(1.0, peak))
+        with self._audio_level_lock:
+            self._audio_rms, self._audio_peak = rms, peak
+
+    def get_audio_amplitude(self) -> tuple[float, float]:
+        """Return the latest bounded RMS/peak pair (raw audio is not retained)."""
+        with self._audio_level_lock:
+            return self._audio_rms, self._audio_peak
+
+    def reset_audio_amplitude(self) -> None:
+        self.publish_audio_amplitude(0.0, 0.0)
 
     def set_model_paths(self, paths: dict[str, str]) -> None:
         self._custom_model_paths = {
@@ -212,6 +239,7 @@ class VoiceEngine:
         on_metrics: Optional[Callable[[dict], None]] = None,
     ):
         import numpy as np
+        self.reset_audio_amplitude()
         sd = importlib.import_module("sounddevice")
         details = self.input_device_details(device_name)
         sample_rate = int(details["sample_rate"])
@@ -219,8 +247,15 @@ class VoiceEngine:
         chunks = []
         sample_count = 0
         started = time.monotonic()
+        last_level_emit = 0.0
+        last_metrics_emit = 0.0
 
-        def update_metrics():
+        def update_metrics(force=False):
+            nonlocal last_metrics_emit
+            now = time.monotonic()
+            if not force and now - last_metrics_emit < .25:
+                return
+            last_metrics_emit = now
             if on_metrics:
                 on_metrics({
                     **details,
@@ -229,14 +264,22 @@ class VoiceEngine:
                 })
 
         def callback(indata, frames, time_info, status):
-            nonlocal sample_count
+            nonlocal sample_count, last_level_emit
             chunks.append(indata.copy())
             sample_count += int(frames)
-            if on_level:
-                try:
-                    on_level(min(1.0, float(np.sqrt(np.mean(np.square(indata)))) * 10.0))
-                except Exception:
-                    logger.debug("Microphone meter callback failed", exc_info=True)
+            # Compute only two scalar levels from this callback block. The mailbox
+            # replaces its previous values, so UI polling cannot accumulate events.
+            try:
+                rms = float(np.sqrt(np.mean(indata * indata))) if indata.size else 0.0
+                peak = float(np.max(np.abs(indata))) if indata.size else 0.0
+                self.publish_audio_amplitude(rms, peak)
+                now = time.monotonic()
+                if on_level and now - last_level_emit >= .05:
+                    last_level_emit = now
+                    on_level(min(1.0, rms * 10.0))
+            except Exception:
+                self.reset_audio_amplitude()
+                logger.debug("Microphone amplitude calculation failed", exc_info=True)
             update_metrics()
 
         try:
@@ -256,7 +299,7 @@ class VoiceEngine:
             if not chunks:
                 raise VoiceOperationError("Microphone opened but captured zero samples. Check mute and input permissions.")
             audio = np.concatenate(chunks, axis=0)
-            update_metrics()
+            update_metrics(force=True)
             return audio, sample_rate, channels, details
         except (VoiceOperationError, VoiceOperationCancelled):
             raise
@@ -265,6 +308,8 @@ class VoiceEngine:
                 f"Microphone capture failed on {details['device_name']} (device {details['device_id']}, "
                 f"{sample_rate} Hz, {channels} channel): {type(exc).__name__}: {exc}"
             ) from exc
+        finally:
+            self.reset_audio_amplitude()
 
     def validate_and_load_model(
         self,
@@ -850,6 +895,7 @@ class VoiceEngine:
 
     def cancel_voice_operation(self) -> None:
         """Cancel capture/transcription, reporting completion after native work returns."""
+        self.reset_audio_amplitude()
         self._recording_stop.set()
         self._stt_cancel.set()
         self._stt_stop.set()

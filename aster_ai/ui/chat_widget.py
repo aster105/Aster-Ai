@@ -81,6 +81,7 @@ class MessageBubble(QFrame):
         routing_reason: str = "",
         duration_ms: int = 0,
         parent: QWidget | None = None,
+        reasoning: str = "",
     ) -> None:
         super().__init__(parent)
         self.role = role
@@ -163,6 +164,8 @@ class MessageBubble(QFrame):
 
         self._refresh_meta()
         self._refresh_body()
+        if reasoning:
+            self.set_reasoning_text(reasoning)
 
     def _refresh_meta(self) -> None:
         bits: List[str] = []
@@ -208,6 +211,26 @@ class MessageBubble(QFrame):
         self.btn_reasoning.setText(f"Show reasoning ({len(self.txt_reasoning.toPlainText())} chars)")
         self.btn_reasoning.setVisible(True)
 
+    def set_reasoning_text(self, text: str) -> None:
+        """Restore persisted reasoning into the collapsed panel without duplicating it."""
+        reasoning = text or ""
+        self.txt_reasoning.setPlainText(reasoning)
+        if not reasoning:
+            if self.btn_reasoning.isChecked():
+                self.btn_reasoning.blockSignals(True)
+                self.btn_reasoning.setChecked(False)
+                self.btn_reasoning.blockSignals(False)
+            self.txt_reasoning.setVisible(False)
+            self.btn_reasoning.setText("Show reasoning")
+            self.btn_reasoning.setVisible(False)
+            return
+        expanded = self.btn_reasoning.isChecked()
+        self.txt_reasoning.setVisible(expanded)
+        self.btn_reasoning.setText(
+            f"{'Hide' if expanded else 'Show'} reasoning ({len(reasoning)} chars)"
+        )
+        self.btn_reasoning.setVisible(True)
+
     def _toggle_reasoning(self, expanded: bool) -> None:
         self.txt_reasoning.setVisible(expanded)
         self.btn_reasoning.setText(
@@ -231,6 +254,10 @@ class MessageBubble(QFrame):
     @property
     def raw_text(self) -> str:
         return self._raw_text
+
+    @property
+    def raw_reasoning(self) -> str:
+        return self.txt_reasoning.toPlainText()
 
 
 class ChatTranscriptView(QScrollArea):
@@ -283,6 +310,7 @@ class ChatTranscriptView(QScrollArea):
         routing_label: str = "",
         routing_reason: str = "",
         duration_ms: int = 0,
+        reasoning: str = "",
     ) -> MessageBubble:
         self._empty_label.setVisible(False)
         bubble = MessageBubble(
@@ -293,6 +321,7 @@ class ChatTranscriptView(QScrollArea):
             routing_label=routing_label,
             routing_reason=routing_reason,
             duration_ms=duration_ms,
+            reasoning=reasoning,
         )
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)

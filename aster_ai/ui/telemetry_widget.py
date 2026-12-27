@@ -38,15 +38,27 @@ class _GaugeRow(QWidget):
         self.bar.setValue(0)
         self.bar.setTextVisible(False)
         self.bar.setFixedHeight(7)
+        self._last_text: str | None = None
+        self._last_bar_value = -1
+        self._last_bar_color: str | None = None
 
         layout.addLayout(top)
         layout.addWidget(self.bar)
 
     def update_metric(self, percent: float | None, text: str, bar_color: str) -> None:
-        self.lbl_value.setText(text)
+        if text != self._last_text:
+            self.lbl_value.setText(text)
+            self._last_text = text
         val = int(max(0, min(100, percent))) if percent is not None else 0
-        self.bar.setValue(val)
-        self.bar.setStyleSheet(f"QProgressBar::chunk {{ background-color: {bar_color}; border-radius: 3px; }}")
+        if val != self._last_bar_value:
+            self.bar.setValue(val)
+            self._last_bar_value = val
+        if bar_color != self._last_bar_color:
+            self.bar.setStyleSheet(f"QProgressBar::chunk {{ background-color: {bar_color}; border-radius: 3px; }}")
+            self._last_bar_color = bar_color
+
+    def invalidate_style_cache(self) -> None:
+        self._last_bar_color = None
 
 
 class TelemetryWidget(QFrame):
@@ -79,9 +91,14 @@ class TelemetryWidget(QFrame):
         self.lbl_hw.setWordWrap(True)
         self.lbl_hw.setAlignment(Qt.AlignLeft)
         layout.addWidget(self.lbl_hw)
+        self._last_hw_text = "Detecting hardware..."
 
     def set_theme(self, theme: ThemePalette) -> None:
+        if theme == self._theme:
+            return
         self._theme = theme
+        for row in (self.cpu_row, self.ram_row, self.gpu_row, self.vram_row):
+            row.invalidate_style_cache()
 
     def _color_for(self, pct: float | None) -> str:
         if pct is None:
@@ -120,4 +137,7 @@ class TelemetryWidget(QFrame):
 
         cpu_short = s.cpu_name.replace("with Radeon Graphics", "").strip() if s.cpu_name else "CPU"
         gpu_short = s.gpu_name.replace("AMD ", "").replace("(TM) ", "").strip() if s.gpu_name else "GPU"
-        self.lbl_hw.setText(f"{cpu_short}\n{gpu_short} · {s.gpu_status}")
+        hw_text = f"{cpu_short}\n{gpu_short} · {s.gpu_status}"
+        if hw_text != self._last_hw_text:
+            self.lbl_hw.setText(hw_text)
+            self._last_hw_text = hw_text

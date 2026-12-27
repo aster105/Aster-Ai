@@ -257,6 +257,70 @@ def test_empty_microphone_recording_is_an_actionable_failure(monkeypatch) -> Non
         voice.VoiceEngine().capture_microphone(duration_seconds=0.05)
 
 
+def test_existing_microphone_callback_publishes_only_rms_peak_and_resets_after_capture(monkeypatch) -> None:
+    levels = []
+    sample = np.asarray([[.1], [-.1], [.2], [-.2]], dtype=np.float32)
+
+    class FakeInputStream:
+        def __init__(self, **kwargs): self.callback=kwargs["callback"]
+        def __enter__(self):
+            self.callback(sample, len(sample), None, None)
+            return self
+        def __exit__(self, *_args): return False
+
+    class FakeSoundDevice:
+        InputStream=FakeInputStream
+        default=type("Default", (), {"device": (0, 0)})()
+        @staticmethod
+        def query_devices(): return [{"name":"Amplitude test mic", "max_input_channels":1, "default_samplerate":16000}]
+        @staticmethod
+        def check_input_settings(**_kwargs): return None
+
+    original_import=importlib.import_module
+    monkeypatch.setattr(voice.importlib, "import_module", lambda name: FakeSoundDevice if name == "sounddevice" else original_import(name))
+    engine=voice.VoiceEngine()
+    engine.capture_microphone(duration_seconds=.05, on_level=lambda _level: levels.append(engine.get_audio_amplitude()))
+    assert levels and levels[0][0] == pytest.approx(np.sqrt(np.mean(sample*sample)))
+    assert levels[0][1] == pytest.approx(.2)
+    assert engine.get_audio_amplitude() == (0.0, 0.0)
+
+
+def test_audio_mailbox_clamps_clipping_and_sapi_playback_amplitude_is_unavailable() -> None:
+    engine=voice.VoiceEngine()
+    engine.publish_audio_amplitude(2.0, 4.0)
+    assert engine.get_audio_amplitude() == (1.0, 1.0)
+    engine.publish_audio_amplitude(float("nan"), float("inf"))
+    assert engine.get_audio_amplitude() == (0.0, 0.0)
+    engine.reset_audio_amplitude()
+    assert engine.get_audio_amplitude() == (0.0, 0.0)
+    assert engine.playback_amplitude_available is False
+
+
+def test_missing_microphone_clears_amplitude_mailbox(monkeypatch) -> None:
+    class NoInputDevice:
+        default=type("Default", (), {"device": (-1, -1)})()
+        @staticmethod
+        def query_devices(): return []
+
+    original_import=importlib.import_module
+    monkeypatch.setattr(voice.importlib, "import_module", lambda name: NoInputDevice if name == "sounddevice" else original_import(name))
+    engine=voice.VoiceEngine()
+    engine.publish_audio_amplitude(.8, .9)
+    with pytest.raises(voice.VoiceOperationError, match="No microphone input device"):
+        engine.capture_microphone(duration_seconds=.05)
+    assert engine.get_audio_amplitude() == (0.0, 0.0)
+    engine.publish_audio_amplitude(.7, .8)
+    engine.cancel_voice_operation()
+    assert engine.get_audio_amplitude() == (0.0, 0.0)
+
+
+def test_amplitude_mailbox_keeps_only_latest_thread_safe_pair() -> None:
+    engine=voice.VoiceEngine()
+    worker=threading.Thread(target=lambda: [engine.publish_audio_amplitude(i/1000, i/500) for i in range(1, 1001)])
+    worker.start(); worker.join()
+    assert engine.get_audio_amplitude() == (1.0, 1.0)
+
+
 def test_empty_transcription_is_returned_as_empty_not_dropped(monkeypatch) -> None:
     class EmptyWhisper:
         def transcribe(self, audio, vad_filter):

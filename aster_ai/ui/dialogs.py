@@ -9,12 +9,15 @@ import time
 from typing import Callable, List
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QColorDialog,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -39,7 +42,8 @@ from ..memory import SemanticMemory
 from ..tools import ToolCallRequest
 from ..voice import VoiceCapabilities, VoiceEngine, VoiceOperationCancelled, VoiceSignalBridge
 from ..performance import DIAGNOSTICS, temperature_readings, benchmark_prompt
-from .theme import ThemePalette
+from .theme import THEMES, ThemePalette, build_stylesheet, get_theme, valid_custom_accent
+from .core_widget import AICoreWidget
 
 
 class _VoiceTaskWorker(QThread):
@@ -112,12 +116,14 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
         tabs.addTab(self._build_models_tab(), "Connection & Models")
+        tabs.addTab(self._build_appearance_tab(), "Appearance")
         tabs.addTab(self._build_routing_tab(), "Routing & Context")
         tabs.addTab(self._build_memory_tab(), "Semantic Memory")
         tabs.addTab(self._build_voice_safety_tab(voice_caps), "Voice & Safety")
         tabs.addTab(self._build_voice_diagnostics_tab(), "Voice Diagnostics")
         tabs.addTab(self._build_performance_tab(), "Performance Diagnostics")
         layout.addWidget(tabs)
+        self._refresh_appearance_preview()
 
         btns = QHBoxLayout()
         btns.addStretch()
@@ -163,6 +169,9 @@ class SettingsDialog(QDialog):
     def _run_benchmark(self) -> None:
         if not self._client or not self.cb_benchmark_model.currentData():
             self.txt_benchmark.setPlainText("Connect to LM Studio and select an installed model first."); return
+        existing = getattr(self, "_benchmark_worker", None)
+        if existing is not None and existing.isRunning():
+            return
         profiles = ["eco", "balanced", "performance"] if self.cb_benchmark_profiles.currentData()=="all" else [self._cfg.performance_profile]
         self._benchmark_worker = _BenchmarkWorker(self._client, str(self.cb_benchmark_model.currentData()), profiles, self)
         self._benchmark_worker.result_text.connect(self.txt_benchmark.setPlainText)
@@ -174,11 +183,33 @@ class SettingsDialog(QDialog):
 
     def _refresh_performance(self) -> None:
         sensors = temperature_readings()
+        monitor = getattr(self.parent(), "monitor", None)
+        if monitor is not None:
+            stats = monitor.snapshot()
+            DIAGNOSTICS.update(app_cpu_percent=stats.app_cpu_percent, app_ram_mb=stats.app_ram_mb)
         rendered = DIAGNOSTICS.render()
         rendered += "\nTemperature sensors (psutil): " + ", ".join(
             f"{name}: {value:.1f} °C (measured)" if value is not None else f"{name}: unavailable"
             for name, value in sensors.items()
         )
+        core = getattr(self.parent(), "core_widget", None)
+        if core is not None:
+            d = core.render_diagnostics()
+            rendered += (
+                "\n\nRendering diagnostics (measured; paint events are not displayed FPS):\n"
+                f"Configured FPS: {d['configured_fps']}\n"
+                f"Paint-event frequency: {d['paint_event_hz']:.1f} Hz (Qt paint events; not displayed/compositor FPS)\n"
+                "Displayed FPS: not measured\n"
+                f"Average frame interval: {d['average_frame_interval_ms']:.2f} ms\n"
+                f"95th percentile frame interval: {d['p95_frame_interval_ms']:.2f} ms\n"
+                f"Average paint duration: {d['average_paint_ms']:.2f} ms\n"
+                f"95th percentile paint duration: {d['p95_paint_ms']:.2f} ms\n"
+                f"Missed frame deadlines: {d['missed_deadlines']} / {d['frame_interval_samples']} "
+                f"({d['missed_deadline_percent']:.1f}% over {d['missed_deadline_threshold_ms']:.1f} ms)\n"
+                f"Active dots: {d['active_dots']}"
+            )
+        else:
+            rendered += "\n\nRendering diagnostics: unavailable until attached to the main window."
         self.txt_performance.setPlainText(rendered)
 
     def _build_models_tab(self) -> QWidget:
@@ -189,14 +220,6 @@ class SettingsDialog(QDialog):
 
         self.ed_url = QLineEdit(self._cfg.lm_studio_url)
         form.addRow("LM Studio URL (localhost only):", self.ed_url)
-
-        self.cb_theme = QComboBox()
-        self.cb_theme.addItem("JARVIS (Blue)", "jarvis")
-        self.cb_theme.addItem("ULTRON (Red)", "ultron")
-        idx = self.cb_theme.findData(self._cfg.theme)
-        if idx >= 0:
-            self.cb_theme.setCurrentIndex(idx)
-        form.addRow("Interface Theme:", self.cb_theme)
 
         self.chk_single_llm = QCheckBox(
             "Load only ONE large language model at a time (recommended for 4GB VRAM / 8GB RAM)"
@@ -239,6 +262,103 @@ class SettingsDialog(QDialog):
 
         return w
 
+    def _build_appearance_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        form = QFormLayout()
+        form.setSpacing(9)
+        self.cb_appearance_theme = QComboBox()
+        for key, palette in THEMES.items():
+            self.cb_appearance_theme.addItem(palette.display_name, key)
+        index = self.cb_appearance_theme.findData(self._cfg.theme)
+        self.cb_appearance_theme.setCurrentIndex(index if index >= 0 else self.cb_appearance_theme.findData("jarvis"))
+        form.addRow("Theme:", self.cb_appearance_theme)
+
+        accent_row = QHBoxLayout()
+        self.ed_custom_accent = QLineEdit(self._cfg.custom_accent_color)
+        self.ed_custom_accent.setPlaceholderText("Theme default (or #RRGGBB)")
+        self.btn_pick_accent = QPushButton("Choose Color")
+        self.btn_pick_accent.clicked.connect(self._pick_custom_accent)
+        accent_row.addWidget(self.ed_custom_accent, 1)
+        accent_row.addWidget(self.btn_pick_accent)
+        form.addRow("Custom accent:", accent_row)
+
+        self.sp_core_glow = QDoubleSpinBox()
+        self.sp_core_glow.setRange(0.0, 2.0)
+        self.sp_core_glow.setSingleStep(.1)
+        self.sp_core_glow.setValue(self._cfg.core_glow_intensity)
+        form.addRow("Core glow intensity:", self.sp_core_glow)
+        self.sp_corner_radius = QSpinBox()
+        self.sp_corner_radius.setRange(4, 24)
+        self.sp_corner_radius.setValue(self._cfg.interface_corner_radius)
+        form.addRow("Interface corner radius:", self.sp_corner_radius)
+        layout.addLayout(form)
+
+        self.appearance_preview = QFrame()
+        self.appearance_preview.setObjectName("Card")
+        preview_layout = QHBoxLayout(self.appearance_preview)
+        preview_layout.setContentsMargins(10, 8, 10, 8)
+        self.appearance_preview_core = AICoreWidget(self._theme, self.appearance_preview)
+        self.appearance_preview_core.setMinimumWidth(178)
+        self.appearance_preview_core.set_particle_settings(96, 1.6, True, 18, 12)
+        self.appearance_preview_core.set_state("standby", "Live appearance preview")
+        self.preview_statuses = QLabel("Accent preview\nWarning sample\nError sample")
+        self.preview_statuses.setWordWrap(True)
+        preview_layout.addWidget(self.appearance_preview_core)
+        preview_layout.addWidget(self.preview_statuses, 1)
+        layout.addWidget(self.appearance_preview)
+
+        self.btn_reset_appearance = QPushButton("Reset appearance defaults")
+        self.btn_reset_appearance.clicked.connect(self._reset_appearance)
+        layout.addWidget(self.btn_reset_appearance)
+        layout.addStretch(1)
+        self.cb_appearance_theme.currentIndexChanged.connect(self._refresh_appearance_preview)
+        self.ed_custom_accent.textChanged.connect(self._refresh_appearance_preview)
+        self.sp_core_glow.valueChanged.connect(self._refresh_appearance_preview)
+        self.sp_corner_radius.valueChanged.connect(self._refresh_appearance_preview)
+        return page
+
+    def _pick_custom_accent(self) -> None:
+        initial = get_theme(self.cb_appearance_theme.currentData(), valid_custom_accent(self.ed_custom_accent.text())).accent
+        selected = QColorDialog.getColor(QColor(initial), self, "Choose custom accent color")
+        if selected.isValid():
+            self.ed_custom_accent.setText(selected.name().upper())
+
+    def _refresh_appearance_preview(self, *_args) -> None:
+        key = self.cb_appearance_theme.currentData() or "jarvis"
+        accent = valid_custom_accent(self.ed_custom_accent.text())
+        palette = get_theme(str(key), accent)
+        previous = getattr(self, "_appearance_preview_theme", None)
+        self._appearance_preview_theme = palette
+        self._theme = palette
+        radius = self.sp_corner_radius.value()
+        stylesheet_key = (palette, radius)
+        if stylesheet_key != getattr(self, "_preview_stylesheet_key", None):
+            self._preview_stylesheet_key = stylesheet_key
+            self.setStyleSheet(build_stylesheet(palette, radius))
+        if hasattr(self, "appearance_preview_core"):
+            self.appearance_preview_core.set_theme(palette)
+            self.appearance_preview_core.set_appearance_settings(self.sp_core_glow.value())
+        if hasattr(self, "preview_statuses") and palette != previous:
+            self.preview_statuses.setTextFormat(Qt.RichText)
+            self.preview_statuses.setText(
+                f'<span style="color:{palette.accent_bright}">Accent preview</span><br>'
+                f'<span style="color:{palette.warn}">Warning sample</span><br>'
+                f'<span style="color:{palette.danger}">Error sample</span>'
+            )
+        if hasattr(self, "safety_note"):
+            self.safety_note.setStyleSheet(
+                f"color: {palette.warn_text}; background: {palette.warn_bg}; padding: 6px; "
+                f"border-radius: {max(2, round(radius*.3))}px; font-size: 11px;"
+            )
+
+    def _reset_appearance(self) -> None:
+        self.cb_appearance_theme.setCurrentIndex(self.cb_appearance_theme.findData("jarvis"))
+        self.ed_custom_accent.clear()
+        self.sp_core_glow.setValue(1.0)
+        self.sp_corner_radius.setValue(10)
+        self._refresh_appearance_preview()
+
     def _build_routing_tab(self) -> QWidget:
         w = QWidget()
         form = QFormLayout(w)
@@ -258,6 +378,39 @@ class SettingsDialog(QDialog):
         self.cb_performance.setCurrentIndex(max(0, profile_index))
         self.cb_performance.setToolTip("Sets conservative context, indexing, animation and model-retention policies.")
         form.addRow("Performance profile:", self.cb_performance)
+        self.cb_anim_fps = QComboBox(); self.cb_anim_fps.addItem("30 FPS (default)",30); self.cb_anim_fps.addItem("60 FPS",60)
+        self.cb_anim_fps.setCurrentIndex(1 if self._cfg.animation_fps == 60 else 0)
+        form.addRow("Core animation rate:", self.cb_anim_fps)
+        self.sp_particles = QSpinBox(); self.sp_particles.setRange(24,512); self.sp_particles.setValue(self._cfg.particle_count)
+        form.addRow("Particle count:", self.sp_particles)
+        self.sp_particle_size = QDoubleSpinBox(); self.sp_particle_size.setRange(.5,6); self.sp_particle_size.setSingleStep(.25); self.sp_particle_size.setValue(self._cfg.particle_size)
+        form.addRow("Particle size:", self.sp_particle_size)
+        self.chk_particle_glow = QCheckBox("Particle glow"); self.chk_particle_glow.setChecked(self._cfg.particle_glow); form.addRow("",self.chk_particle_glow)
+        self.sp_particle_speed = QDoubleSpinBox(); self.sp_particle_speed.setRange(1,90); self.sp_particle_speed.setValue(self._cfg.particle_rotation_speed)
+        form.addRow("Rotation speed:",self.sp_particle_speed)
+        self.sp_transition = QSpinBox(); self.sp_transition.setRange(0, 3000); self.sp_transition.setSingleStep(50)
+        self.sp_transition.setSuffix(" ms"); self.sp_transition.setValue(self._cfg.animation_transition_ms)
+        self.sp_transition.setToolTip("Time used to ease between core activity patterns. Default: 500 ms.")
+        form.addRow("Core state transition:", self.sp_transition)
+        self.chk_reduced_motion = QCheckBox("Reduced motion"); self.chk_reduced_motion.setChecked(self._cfg.animation_reduced_motion)
+        self.chk_reduced_motion.setToolTip("Reduces wave intensity and speed while keeping activity states visible.")
+        form.addRow("", self.chk_reduced_motion)
+        self.chk_audio_reactivity = QCheckBox("Microphone audio reactivity")
+        self.chk_audio_reactivity.setChecked(self._cfg.audio_reactivity_enabled)
+        self.chk_audio_reactivity.setToolTip("Use live microphone RMS/peak levels while recording. SAPI speaking animation remains procedural.")
+        form.addRow("", self.chk_audio_reactivity)
+        self.sp_mic_sensitivity = QSpinBox(); self.sp_mic_sensitivity.setRange(0, 100)
+        self.sp_mic_sensitivity.setValue(self._cfg.microphone_sensitivity)
+        self.sp_mic_sensitivity.setToolTip("Higher sensitivity lowers the noise floor. 50 is a balanced default.")
+        form.addRow("Microphone sensitivity:", self.sp_mic_sensitivity)
+        self.sp_audio_intensity = QDoubleSpinBox(); self.sp_audio_intensity.setRange(0.0, 2.0)
+        self.sp_audio_intensity.setSingleStep(.1); self.sp_audio_intensity.setValue(self._cfg.audio_animation_intensity)
+        form.addRow("Audio animation intensity:", self.sp_audio_intensity)
+        self.sp_audio_smoothing = QSpinBox(); self.sp_audio_smoothing.setRange(20, 600)
+        self.sp_audio_smoothing.setSingleStep(20); self.sp_audio_smoothing.setSuffix(" ms")
+        self.sp_audio_smoothing.setValue(self._cfg.audio_smoothing_ms)
+        self.sp_audio_smoothing.setToolTip("Attack is faster than release; larger values smooth meter movement more.")
+        form.addRow("Audio smoothing:", self.sp_audio_smoothing)
 
         self.sp_ram_headroom = QDoubleSpinBox()
         self.sp_ram_headroom.setRange(1.0, 6.0)
@@ -404,7 +557,8 @@ class SettingsDialog(QDialog):
             "strictly sandboxed inside the ASTER AI folder."
         )
         safety_note.setWordWrap(True)
-        safety_note.setStyleSheet(f"color: {self._theme.warn}; font-size: 11px;")
+        self.safety_note = safety_note
+        safety_note.setStyleSheet(f"color: {self._theme.warn_text}; background: {self._theme.warn_bg}; padding: 6px; border-radius: 4px; font-size: 11px;")
         form.addRow("Safety:", safety_note)
         return w
 
@@ -562,7 +716,10 @@ class SettingsDialog(QDialog):
 
     def _on_save(self) -> None:
         self._cfg.lm_studio_url = self.ed_url.text().strip()
-        self._cfg.theme = self.cb_theme.currentData()
+        self._cfg.theme = str(self.cb_appearance_theme.currentData() or "jarvis")
+        self._cfg.custom_accent_color = valid_custom_accent(self.ed_custom_accent.text())
+        self._cfg.core_glow_intensity = self.sp_core_glow.value()
+        self._cfg.interface_corner_radius = self.sp_corner_radius.value()
         self._cfg.single_llm_mode = self.chk_single_llm.isChecked()
         self._cfg.auto_load_models = self.chk_auto_load.isChecked()
         self._cfg.auto_route = self.chk_auto_route.isChecked()
@@ -574,6 +731,15 @@ class SettingsDialog(QDialog):
         }
         self._cfg.context_length = self.sp_ctx.value()
         self._cfg.performance_profile = str(self.cb_performance.currentData() or "balanced")
+        self._cfg.animation_fps = int(self.cb_anim_fps.currentData())
+        self._cfg.particle_count = self.sp_particles.value(); self._cfg.particle_size = self.sp_particle_size.value()
+        self._cfg.particle_glow = self.chk_particle_glow.isChecked(); self._cfg.particle_rotation_speed = self.sp_particle_speed.value()
+        self._cfg.animation_transition_ms = self.sp_transition.value()
+        self._cfg.animation_reduced_motion = self.chk_reduced_motion.isChecked()
+        self._cfg.audio_reactivity_enabled = self.chk_audio_reactivity.isChecked()
+        self._cfg.microphone_sensitivity = self.sp_mic_sensitivity.value()
+        self._cfg.audio_animation_intensity = self.sp_audio_intensity.value()
+        self._cfg.audio_smoothing_ms = self.sp_audio_smoothing.value()
         self._cfg.ram_headroom_gb = self.sp_ram_headroom.value()
         self._cfg.resource_management_mode = str(self.cb_resource_mode.currentData() or "adaptive")
         self._cfg.thermal_warning_c = self.sp_thermal_warning.value()
@@ -862,6 +1028,25 @@ class SettingsDialog(QDialog):
     def _test_tts(self) -> None:
         if self._voice:
             self._run_voice_task(lambda stage, metrics, cancel: self._voice.verify_tts(), "Testing Windows SAPI")
+
+    def _cancel_running_tasks(self) -> None:
+        watchdog = getattr(self, "_diag_watchdog", None)
+        if watchdog is not None:
+            watchdog.stop()
+        benchmark = getattr(self, "_benchmark_worker", None)
+        if benchmark is not None and benchmark.isRunning():
+            benchmark.cancel_event.set()
+        running_voice = [worker for worker in getattr(self, "_voice_workers", []) if worker.isRunning()]
+        for worker in running_voice:
+            worker.cancel_event.set()
+        if self._voice is not None and (running_voice or getattr(self, "_diag_operation_active", False)):
+            self._voice.cancel_voice_operation()
+
+    def done(self, result: int) -> None:
+        # Cancel benchmark/voice work when the modal closes so no orphaned worker
+        # keeps running after Cancel/Save or blocks main-window shutdown.
+        self._cancel_running_tasks()
+        super().done(result)
 
     def result_config(self) -> AppConfig:
         return self._cfg

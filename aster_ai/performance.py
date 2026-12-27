@@ -23,6 +23,8 @@ class PerformanceSnapshot:
     events: str = "No model load/unload events recorded."
     ram_peak_gb: Optional[float] = None
     vram_mb: Optional[float] = None
+    app_cpu_percent: Optional[float] = None
+    app_ram_mb: Optional[float] = None
 
 
 class PerformanceDiagnostics:
@@ -47,6 +49,8 @@ class PerformanceDiagnostics:
                 f"Whisper transcription: {fmt('whisper_ms', 'ms')}\n"
                 f"Prompt processing speed: {fmt('prompt_tps', 'tokens/sec')}\n"
                 f"Peak RAM: {fmt('ram_peak_gb', 'GB')}\nVRAM: {fmt('vram_mb', 'MB')}\n"
+                f"Application CPU: {fmt('app_cpu_percent', '%')}\n"
+                f"Application RAM: {fmt('app_ram_mb', 'MB')}\n"
                 f"Model events: {s['events']}\nModel requirement: estimated from model file size.")
 
 

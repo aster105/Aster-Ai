@@ -1,5 +1,146 @@
 # Changelog
 
+## V2.0.8 — Session Lifecycle Stability (Stable V2.0 Release)
+
+- Prepared V2.0.8 as the stable V2.0 release. Updated `README.md` for the stable release, aligned package version metadata (`aster_ai.__version__`) to `2.0.8`, and verified release exclusions, Git author/tagger identity using the configured GitHub noreply address, and full offline test suite (**127 passed**).
+- Fixed BUG-UI-003: switching conversations while ASTER was processing or streaming caused `RuntimeError` (`Internal C++ object (MessageBubble) already deleted`) from `_on_reasoning_chunk` -> `append_reasoning_text` (and previously `_on_completed` -> `set_text`). Root cause: `clear_messages()` scheduled the active `_active_bubble` for deletion when loading another conversation, but the main window still held and updated that global bubble reference during reasoning, streaming and completion; completion also saved under the currently viewed conversation instead of the request's origin.
+- Bound each active inference request to its originating conversation ID with separate live response/reasoning buffers. Conversation switches and new sessions detach the local bubble reference and continue background generation in the originating conversation only; returning mid-generation restores the live partial response and reasoning, while completion persists the assistant message and reasoning only to the origin conversation. Overlapping inference requests remain blocked.
+- Guarded reasoning, streaming, flush, tool-result, completion and failure handlers so destroyed or non-displayed conversation widgets never receive updates, and background results/errors cannot leak into the currently viewed session. Background cancellation, active-session deletion (cancels and discards the response), deletion of another session, and application shutdown remain safe.
+- Added a processing indicator beside the originating session in the history list while generation is active, updated on switches and cleared after completion, failure, cancellation or deletion.
+- Preserved V2.0.7 reasoning persistence and collapsible panels, reasoning exclusions from context/summary/memory/TTS, and single-model/single-generation policies.
+- Added offscreen regression coverage for switching during reasoning and response streaming, repeated switching, creating a new session during generation, live restoration before and after completion, overlapping-request rejection, background cancellation, active-session deletion, shutdown during background generation, and correct response/reasoning persistence. Full suite: **127 passed**.
+- Limitations: verification uses automated offscreen Qt and fake LM Studio, monitor and audio backends; live LM Studio generation, target-display visual review, and packaged Windows restart/shutdown behavior were not exercised.
+
+## V2.0.7 — Reasoning History Persistence
+
+- Fixed BUG-UI-002: model-provided reasoning is now persisted and restored when reopening conversations. Root cause: streaming reasoning was only appended to the active in-memory bubble; completion saved just the visible assistant text, and conversation loading rebuilt bubbles from stored messages without any reasoning payload.
+- Added a separate `message_reasoning` SQLite table keyed one-to-one by assistant message id, with legacy database compatibility (`CREATE TABLE IF NOT EXISTS`, no changes to existing message rows), replacement-only upserts to prevent duplicate entries, and explicit cleanup when conversations are deleted. Older conversations load with empty reasoning and never have reasoning fabricated.
+- Restored persisted reasoning into the existing collapsible reasoning panel alongside its corresponding assistant message on conversation open/startup restart. The panel remains collapsed by default, survives Standard/Compact/Immersive mode switches, and keeps reasoning separate from streaming response text.
+- Reasoning remains excluded from final assistant content, model context, conversation summaries, semantic memory indexing, and TTS playback. Streaming, cancellation and reasoning On/Off behavior are unchanged.
+- Added regression coverage for conversation switching, layout-mode preservation, application restart, legacy database migration, duplicate prevention, conversation deletion cleanup, and reasoning exclusion from context/summaries/memory/TTS. Full suite: **123 passed**.
+- Limitations: verification uses automated offscreen Qt and fake LM Studio/audio backends; live LM Studio reasoning streams, target-display visual review, and restart behavior on the packaged Windows build were not exercised.
+
+## V2.0.6 — Immersive User Prompt Display Fix
+
+- Fixed BUG-UI-001: submitted user prompts now display immediately in Immersive mode for both typed prompts and voice transcriptions. Root cause: Immersive reused the voice-status `QLabel` for user input, while synchronization only restored the latest stored user message when that label still matched the initial `"Voice transcript: Ready"` text. Voice stage updates could overwrite the prompt, and opening/creating conversations did not refresh the Immersive snapshot.
+- Added a shared Immersive prompt/display synchronization path: submitted prompts render immediately as plain text in the existing Immersive label, voice stages stay in the core/activity display instead of replacing the prompt, and mode/conversation changes read the existing conversation history without appending duplicate messages or widgets. Streaming responses are preserved when switching layouts mid-generation, reasoning stays in the existing separate reasoning panel, and the centered animated core/layout structure is unchanged.
+- Added offscreen integration regressions for immediate typed and voice prompt display, duplicate prevention, conversation switching, streaming/reasoning preservation across layout switches, and existing history restoration. Full suite: **120 passed**.
+- Limitations: verification is automated offscreen Qt with fake LM Studio, monitor, and audio backends. Live visual review on the target display, real microphone/Whisper/SAPI playback, and live LM Studio generation were not exercised.
+
+## V2.0.5.3 — Integration Testing and Monitoring Fix
+
+- Fixed a V2.0.5.2 integration regression: hiding/minimizing the window paused the hardware monitor, which could stop essential CPU/RAM/GPU polling during active inference, transcription, or other background work. `HardwareMonitor` now polls for the full application lifetime; only the visual telemetry refresh timer and the core animation timer suspend while hidden/minimized. `get_system_status` and resource/thermal safety checks continue to receive fresh metrics.
+- Hardened shutdown: startup model discovery now uses an owned single-shot timer that is stopped on close, model refresh/callbacks return after close begins, and the final close path stops telemetry, stream-flush and close-poll timers before stopping the monitor and closing storage. Active inference and voice work still cancel and drain during shutdown.
+- Closed Settings dialog test/benchmark workers on Cancel/Save and prevented repeated benchmark clicks from spawning duplicate workers.
+- Added automated offscreen integration regression coverage (`tests/test_integration.py`) for text/reasoning/model switching, cancellation and TTS lifecycle, microphone/transcription cancel-and-recovery, hidden/minimized background inference with live monitoring, Standard/Compact/Immersive switching, all four themes, fullscreen/minimize/restore/shutdown cleanup, memory retrieval, Native/Adaptive/Strict resource-mode forwarding, permissioned tool approval and denial, early shutdown before delayed discovery, and duplicate timer/worker checks.
+- Verification: **117 passed** with `pytest -q`. These tests use an offscreen Qt platform and fake LM Studio, monitor, and audio backends to verify wiring and lifecycle. Live LM Studio inference, real hardware temperature/GPU counters, physical microphone/Whisper/SAPI audio, and actual display/compositor behavior on the target Victus 15 were not exercised. The known immersive user-prompt display bug was left for a subsequent UI fix.
+
+## V2.0.5.2 — Resource Optimization
+
+- Reduced per-frame paint work by caching label/activity fonts, activity font metrics, theme colors, and the elided subtitle keyed by subtitle/width. The 120-sample diagnostic buffers remain bounded and unchanged.
+- Removed unnecessary repaints/cache invalidations: identical `set_theme`, particle, transition and audio settings are now no-ops; the core animation timer starts only when shown and stops when hidden or minimized; unopened Settings appearance previews no longer run an animation timer.
+- Paused the main telemetry timer and hardware monitor polling while the window is hidden/minimized, with an immediate refresh on restore. Hidden Compact/Immersive telemetry widgets skip updates; telemetry gauges skip unchanged label text, progress values and repeated stylesheet reloads. Settings appearance previews reuse the existing stylesheet/text when only unrelated values change.
+- Preserved Native/Adaptive/Strict resource management, 30/60 FPS `Qt.PreciseTimer` behavior, animation transitions, and existing functionality. The known immersive user-prompt display bug was left untouched.
+- Verification: **110 passed** (baseline 106). Equivalent offscreen core benchmark (180 dots, 2 s × 3 median, JARVIS): 30 FPS paint duration **0.799 → 0.751 ms** avg / **0.946 → 0.877 ms** p95, frame interval **33.01 → 32.99 ms** avg / **33.78 → 33.84 ms** p95, 0 missed deadlines, ~30.3 paint events/s; 60 FPS paint duration **0.752 → 0.718 ms** avg / **0.875 → 0.827 ms** p95, frame interval **17.01 → 16.99 ms** avg / **17.84 → 17.79 ms** p95, 0 missed deadlines, ~58.8–58.9 paint events/s. Process RAM was effectively unchanged (~45 MB); core-sample CPU medians were noisy (30 FPS 4.7% → 3.1%, 60 FPS 4.7% → 4.7%).
+- Limitations: these are software/offscreen paint-event measurements, not displayed FPS or target Victus 15 hardware behavior. The active-core sample does not capture idle savings from paused hidden/minimized telemetry; hidden-window savings were verified structurally by regression tests.
+
+## V2.0.5.1 — Rendering Diagnostics
+
+- Extended the existing Performance Diagnostics tab with measured Qt paint-event frequency, average/p95 frame intervals, average/p95 paint duration, missed frame deadlines, and application CPU/RAM usage. Paint-event frequency is explicitly labeled as paint events, not displayed/compositor FPS; displayed FPS is reported as not measured.
+- Reused the core widget's existing paint path and bounded 120-sample deques, and the existing 1 Hz hardware monitor/telemetry timer for process CPU and resident RAM. No new timers or threads were added. Switching configured rates clears stale frame samples and resets the interval clock.
+- Added 30/60 FPS regression coverage and switched the core timer to `Qt.PreciseTimer`; the default coarse timer rounded the 33 ms/30 FPS interval to roughly 47 ms on this Windows host. Adaptive pressure throttling to 5 FPS and recovery remain unchanged. The known immersive user-prompt display bug was left untouched.
+- Verification: **106 passed** (baseline 102). Offscreen Qt 2.5 s samples on this host: 30 FPS configured — 30.3 paint events/s, 32.99 ms avg / 33.66 ms p95 interval, 0.797 ms avg / 0.944 ms p95 paint, 0/75 missed deadlines, ~2.5% app CPU, ~44.1 MB RAM; 60 FPS configured — 58.8 paint events/s, 17.00 ms avg / 17.82 ms p95 interval, 0.776 ms avg / 0.910 ms p95 paint, 0/120 missed deadlines, ~5.6% app CPU, ~44.3 MB RAM.
+- Limitations: these are software/offscreen paint-event measurements, not displayed FPS or live compositor behavior on the target Victus 15. Missed deadlines use a 15% scheduling tolerance above the configured frame period and reflect the bounded recent window only.
+
+## V2.0.4.3 — Immersive Core Render Fix
+
+- Fixed the missing animated AI core in Immersive mode. `_move_core_to_immersive` passed `Qt.AlignCenter` as an alignment flag to `QHBoxLayout.addWidget`. Qt interprets an alignment flag on `addWidget` as "use this widget's preferred size and center it" — overriding the `Expanding` size policy — so with `setMinimumSize(0, 0)` and no custom `sizeHint`, the layout collapsed the core to 0×0 pixels and nothing painted. The fix removes the `Qt.AlignCenter` flag from `addWidget` (the `Expanding` policy now fills the slot as intended) and sets `minimumSize(120, 120)` so the layout always has a floor to work with on small windows.
+- Added `sizeHint()` to `AICoreWidget` returning `260×260` so layout managers always have a sensible preferred size for geometry passes, regardless of minimum constraints.
+- Updated the existing small-window immersive layout test to assert the correct nonzero minimum (the previous assertion of `== 0` was testing the broken behaviour).
+- Added a new regression test `test_immersive_core_slot_layout_does_not_collapse_core_to_zero` that directly guards against this collapse. Full suite: **102 passed**.
+
+## V2.0.4.2 — Immersive Interface
+
+- Added a visible Standard / Compact / Immersive selector. Standard keeps the desktop layout; Compact narrows the history sidebar and hides secondary telemetry; Immersive centers the existing animated core and keeps activity, active model, transcript/latest response, and the existing input, microphone, speaker, reasoning and stop controls available. The same core, dock and telemetry widgets are reparented between layouts, so switching modes does not create additional renderers or audio streams and retains conversation/widget state.
+- Added F11 fullscreen toggle and Escape behavior: Escape leaves fullscreen first, then returns from Immersive to the prior Standard or Compact mode. Interface mode and optional immersive telemetry visibility persist through the existing local config store. All four themes continue to style the shared core and immersive page.
+- Added regression checks for mode switching and restoration, widget identity during generating/recording/speaking states, telemetry movement, theme switching, small-window core sizing, fullscreen/Escape behavior, invalid-mode fallback and config persistence. Full suite: **101 passed**.
+- Generated static layout previews: `interface_preview_standard.png`, `interface_preview_compact.png` and `interface_preview_immersive.png`.
+- Offscreen Qt core render sample: 120 render calls in **0.0614 s**, **0.512 ms average per call** (about **1955 calls/s**). This is a software render-call measurement, not displayed FPS or end-to-end application performance. Live visual review, fullscreen/compositor behavior, small-window usability and 30/60 FPS/CPU behavior on the Windows 11 Victus 15 remain unverified. The transcript preview is bounded to the latest input, and no live device-specific telemetry layout has been measured.
+
+## V2.0.4.1 — Dynamic Theme Engine
+
+- Added centralized ASTER (violet/blue), JARVIS (cyan/ice blue), ULTRON (crimson/graphite) and MATRIX (emerald/black) semantic palettes, including separate warning/error surfaces and text colors. Invalid theme keys fall back to JARVIS. The header theme button now cycles through all four.
+- Added a dedicated Appearance settings tab with live preview, optional custom `#RRGGBB` accent, core glow intensity, interface corner radius and reset-to-default controls. Preferences persist through the existing config store. Custom accent button text selects the stronger black/white contrast. Theme application updates the core sprite cache, chat/reasoning bubbles, telemetry, settings, Memory Vault and dialogs; cached sprites rebuild only when theme/glow appearance changes.
+- Kept the existing Cartesian renderer, animation/audio reactivity, reduced motion, resource throttling and hidden suspension. Stylesheet updates occur on appearance changes, not animation frames.
+- Generated static previews: `theme_preview_aster.png`, `theme_preview_jarvis.png`, `theme_preview_ultron.png` and `theme_preview_matrix.png`.
+- Added regression tests for all palettes, invalid fallback, custom accents, preview/reset, persistence and switching themes during active animation. Full suite: **95 passed**.
+- Offscreen Qt core renders measured **0.558 ms** (ASTER), **0.563 ms** (JARVIS), **0.562 ms** (ULTRON) and **0.598 ms** (MATRIX) average per render over 60 calls per palette. This is software/offscreen render timing, not displayed FPS or target-device performance. Contrast and live visual quality still need review on Windows 11 at normal display scaling.
+
+## V2.0.3 — Real-Time Audio Reactivity
+
+- Reused the existing Sounddevice capture callback to calculate microphone RMS and peak scalars. A locked, single-value mailbox keeps only the latest pair; the existing sample buffer remains solely for transcription. GUI polling occurs through the core's existing timer, so callbacks never update widgets and polling suspends with hidden/minimized rendering. Level and diagnostics callbacks are rate-limited.
+- Added a configurable microphone-reactivity toggle, sensitivity/noise floor, animation intensity and attack/release smoothing. During recording, measured amplitude drives modest dot brightness, ripple intensity and matrix expansion. Silence decays smoothly; cancellation, errors, disabled reactivity and missing devices clear the level. Reduced motion caps the expansion effect.
+- Inspected the SAPI path: Windows speech runs in a PowerShell `System.Speech.Synthesis.SpeechSynthesizer` process and reports start/completion/errors, but no playback amplitude. Speaking therefore keeps its procedural pulse and identifies it as simulated in the activity subtitle. No system audio capture or dependency was added.
+- Added tests for synthetic microphone RMS/peak, silence, clipping, sensitivity, smoothing, cancellation/reset, unavailable SAPI amplitude, missing devices, thread-safe latest-value handoff, hidden polling suspension and settings. Full suite: **91 passed**.
+- Offscreen Qt sample while recording: 180 renders took **0.0923 s** (**1949.3 calls/s**, **0.513 ms average call**); paint diagnostics reported **0.490 ms average** and **0.656 ms p95**. This does not measure displayed animation FPS, audio device behavior, or performance during live inference on the Victus 15. Live microphone and SAPI playback verification remain pending.
+
+## V2.0.2 — Smooth Neural State Transitions
+
+- Kept the fixed Cartesian circular dot matrix, cached sprites and lookup-driven wave fields. Added distinct startup centre illumination, standby breathing, listening ripples, transcription scans, model-loading orbit, processing diagonals, reasoning cross-waves, generating flow, speaking pulse, red error pulse and dim offline pulse.
+- Added elapsed-time smoothstep transitions (500 ms default, configurable in Settings), including retargeting from the current visual state when an activity is interrupted. Brightness, wave intensity/speed, accent colour and dot-size buckets transition together. Reduced motion lowers wave speed/intensity and breathing.
+- Connected labels and animation to application stages. Ordinary inference is PROCESSING; REASONING is shown only after the reasoning stream emits content. Generation, model loading, voice stages and offline status have separate labels. Recoverable inference, voice and speech errors show an error pulse, then return to standby after 2.2 seconds unless another state has taken over.
+- Added regression tests for all state profiles, interrupted transitions, reduced motion, settings persistence, existing 100 ms clamping, hidden suspension and FPS controls. Full suite: **83 passed**.
+- Offscreen Qt measurement on this host: 180 widget render calls took **0.0891 s** (**2019.5 render calls/s**, **0.495 ms average call**); paint diagnostics over the sample reported **0.469 ms average** and **0.571 ms p95**. These are software/offscreen paint timings, not displayed FPS. Live visual quality, actual 30/60 FPS compositor behavior, and CPU usage during inference/transcription on the Victus 15 remain unverified.
+
+## V2.0.1.7 — Circular 2D Dot Matrix
+
+- Replaced spherical/Fibonacci projection with a uniform precomputed Cartesian grid clipped to a circle. Geometry stays fixed; coordinated LUT-driven radial/diagonal waves animate brightness with a nonzero dot floor. Radial depth changes sprite brightness subtly, without 3D rotation or per-frame gradients.
+- Preserved cached sprites, responsive size, configurable count/size/glow/speed, elapsed-time clamp, activity-linked motion, 30/60 FPS, hidden suspension and adaptive throttling.
+- Tests: **78 passed**, including updated full-circle and fixed-geometry coverage. Generated `dot_matrix_2d_preview.png`.
+- Offscreen Qt `QPixmap.render` measurement on this host: 180 renders in 0.124 s, about **1456 render calls/s** and **0.69 ms mean render-call time**. This is software/offscreen render timing only, not displayed FPS, animation smoothness, or Victus 15 hardware performance. Paint/compositor behavior under live inference remains unverified.
+
+## V2.0.1.6 — Status-Synchronized Core Motion
+
+- Core state and subtitle updates now select motion targets for standby, reasoning/loading, transmitting, recording/transcription, speaking and error activity. Wave speed/intensity, sphere rotation and breathing cadence interpolate over time rather than switching abruptly.
+- Kept the 100 ms elapsed-time clamp, cached Fibonacci point subsets, lookup-table waves, cached sprite table, lower-left layout, 30/60 FPS selection, hidden/minimized suspension and adaptive pressure throttling.
+- Added regression coverage showing streaming and transcription choose different profiles and transitions interpolate smoothly. Full suite: **78 passed**.
+- Live visual feel and paint/compositor/CPU smoothness during real inference or transcription on the Victus 15 remain unverified. State-linked motion is intentionally subtle and limited to the existing rendering engine.
+
+## V2.0.1.5 — Animation Smoothness and Activity Readability
+
+- Precomputed a 256-entry wave lookup table and cached active full-sphere point subsets by configured dot count. Cached sprite tables are reused until settings/theme changes, removing per-dot sine evaluation, repeated subset allocation and per-frame sprite-key construction.
+- Clamped elapsed animation deltas to 100 ms so delayed UI ticks do not cause large phase jumps. Added explicit RECORDING, PREPARING AUDIO, LOADING WHISPER and TRANSCRIBING state labels; activity subtitles are elided to fit while remaining readable at the configured throttled cadence.
+- Existing left-sidebar placement, 30/60 FPS settings, hidden/minimized suspension and adaptive pressure throttling remain unchanged.
+- Full tests: **77 passed**. Victus 15 smoothness and paint/compositor/CPU behavior during live inference and transcription remain unverified; lookup/precompute changes reduce work but are not a real-hardware performance claim.
+
+## V2.0.1.4 — Left Core Layout
+
+- Moved the core below conversation history in the left sidebar and sized it to a 216 px minimum width with a 210–236 px height range. This removes it from the central transcript stack, giving chat history its full central width and leaving the input dock full-width and unobstructed.
+- Core radius scales from the widget's available dimensions; existing full-sphere sampling, cached sprites, settings, active-response state hooks, 30/60 FPS and adaptive throttling are preserved.
+- Tests: **76 passed**, including responsive core-radius bounds. Live visual layout at multiple Victus 15 window sizes and actual paint/compositor FPS remain unverified.
+
+## V2.0.1.3 — Full Sphere and Rendering Diagnostics
+
+- Fixed the crescent: the renderer previously sliced the Fibonacci list in z-sorted order, selecting only a north-pole cap at lower particle counts. It now evenly samples the full 360-degree sphere for every supported count.
+- Kept points inside a responsive circular boundary and dims the far hemisphere rather than removing it. Cached sprites remain reused; motion and coordinated wave luminance remain elapsed-time-driven. Hidden/minimized widgets stop their timer; configured 30/60 FPS and adaptive pressure throttling remain.
+- Rendering diagnostics report configured FPS, measured paint-event FPS, average and p95 paint time, and active dots. Paint-event timing is not the same as end-to-end compositor presentation timing.
+- Tests: **75 passed**, including full-hemisphere sampling, 24-angle projected bounds, and hidden-widget timer suspension. Generated `dot_matrix_full_0.png`, `dot_matrix_full_1.png`, and `dot_matrix_full_2.png` offscreen.
+- Victus 15 visual quality and actual 30/60 FPS performance remain unverified on hardware. Unit tests and static previews do not establish smooth real-world animation.
+
+## V2.0.1.1 — Dot Matrix Rendering Correction
+
+- Replaced the one-hemisphere disk projection with 512 precomputed Fibonacci-sphere points covering both hemispheres. Rotation now projects both front and back surfaces, with subdued back-side shading and stable organized coverage.
+- Cached reusable dot sprites by depth/glow/color/size and removed per-dot gradient creation. Added lightweight measured configured/actual FPS, average frame time, p95 frame time, and active-dot diagnostics.
+- Preserved 30/60 FPS configuration, 30 FPS default, frame-time-independent motion, hidden/minimized suspension, and adaptive pressure throttling. No heavy graphics dependency was added.
+- Verification: full suite **73 passed**. Generated `dot_matrix_angle_0.png`, `dot_matrix_angle_1.png`, and `dot_matrix_angle_2.png` using Qt offscreen rendering. These are static multi-angle previews, not performance benchmarks. Target-device rendering performance remains unverified.
+
+## V2.0.1 — Neural Particle Rendering Engine
+
+- Added deterministic, procedural spherical particle projection to the existing QPainter core: 3D rotation/depth shading, breathing scale and configurable particle count, size, glow, rotation speed, and 30/60 FPS setting. Animation motion uses elapsed time and scales to widget dimensions.
+- Hidden/minimized rendering suspension and V1.3.4 adaptive thermal/memory throttling remain active; pressure throttles to 5 FPS and recovery restores the configured 30/60 FPS rate. No graphics dependency was added.
+- Added a Qt regression test for particle bounds and 30/60 FPS timer configuration. Full test suite: **71 passed**.
+- Rendering FPS/CPU/RAM were not benchmarked on target hardware; the configured cadence is not a claim of achieved frame rate. Existing legacy orbit/ring shapes remain layered with the particle sphere. No audio reactions or themes were added.
+
 ## V1.3.4 — Integration and Verification
 
 - Fixed context assembly so oversized system/summary content and an oversized newest message are bounded to the available context budget. Recent messages remain prioritized; the complete source messages remain in SQLite.

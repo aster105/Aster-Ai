@@ -30,6 +30,8 @@ class HardwareStats:
     vram_total_mb: Optional[float] = None
     gpu_status: str = "probing"
     timestamp: float = 0.0
+    app_cpu_percent: Optional[float] = None
+    app_ram_mb: Optional[float] = None
 
 
 class HardwareMonitor:
@@ -43,6 +45,14 @@ class HardwareMonitor:
         self._gpu_name, self._vram_total_mb = self._detect_primary_gpu()
         # Prime psutil cpu_percent so first sample is meaningful.
         psutil.cpu_percent(interval=None)
+        self._process = None
+        app_ram_mb: Optional[float] = None
+        try:
+            self._process = psutil.Process()
+            self._process.cpu_percent(interval=None)
+            app_ram_mb = float(self._process.memory_info().rss) / (1024 ** 2)
+        except (psutil.Error, OSError):
+            self._process = None
         vm = psutil.virtual_memory()
         self._latest = HardwareStats(
             cpu_percent=0.0,
@@ -56,8 +66,21 @@ class HardwareMonitor:
             vram_total_mb=self._vram_total_mb,
             gpu_status="initializing",
             timestamp=time.time(),
+            app_cpu_percent=0.0 if self._process is not None else None,
+            app_ram_mb=app_ram_mb,
         )
         self._last_gpu_poll = 0.0
+
+    def _sample_process(self) -> tuple[Optional[float], Optional[float]]:
+        """Read this application's CPU % and resident RAM MB from the existing 1 Hz poll."""
+        if self._process is None:
+            return None, None
+        try:
+            cpu = float(self._process.cpu_percent(interval=None))
+            ram_mb = float(self._process.memory_info().rss) / (1024 ** 2)
+            return cpu, ram_mb
+        except (psutil.Error, OSError):
+            return None, None
 
     @staticmethod
     def _detect_cpu_name() -> str:
@@ -154,9 +177,13 @@ class HardwareMonitor:
             self._thread.join(timeout=2.0)
 
     def _run_loop(self) -> None:
+        # Keep essential CPU/RAM/GPU polling active for the entire app lifetime, even
+        # while the main window is hidden/minimized. Only visual telemetry UI updates
+        # are suspended by the main window; safety/status checks rely on fresh samples.
         while not self._stop.is_set():
             cpu_pct = psutil.cpu_percent(interval=None)
             vm = psutil.virtual_memory()
+            app_cpu, app_ram_mb = self._sample_process()
             now = time.time()
 
             with self._lock:
@@ -184,6 +211,8 @@ class HardwareMonitor:
                     vram_total_mb=self._vram_total_mb,
                     gpu_status=gpu_status,
                     timestamp=now,
+                    app_cpu_percent=app_cpu,
+                    app_ram_mb=app_ram_mb,
                 )
 
             self._stop.wait(1.0)

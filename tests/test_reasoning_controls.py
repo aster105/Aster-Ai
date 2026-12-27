@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import asdict
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from aster_ai.config import AppConfig
 from aster_ai.llm_client import LMStudioClient, LMStudioError, ModelInfo, openai_reasoning_effort, resolve_reasoning_effort
 from aster_ai.router import ModelRouter
+from aster_ai.storage import Storage
 
 
 class _Response:
@@ -177,3 +179,89 @@ def test_rejected_reasoning_setting_is_not_retried_or_silently_ignored(monkeypat
     with pytest.raises(LMStudioError, match="no fallback was sent"):
         list(client.stream_chat("model", [], reasoning_effort="high"))
     assert len(captured) == 1
+
+
+def test_reasoning_storage_is_separate_compatible_with_legacy_db_and_cascades_delete(tmp_path):
+    db_path = tmp_path / "legacy_reasoning.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            model_id TEXT NOT NULL DEFAULT '',
+            routing_role TEXT NOT NULL DEFAULT '',
+            routing_reason TEXT NOT NULL DEFAULT '',
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            approx_tokens INTEGER NOT NULL DEFAULT 0,
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            text TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'conversation',
+            source_conversation_id TEXT DEFAULT '',
+            source_message_id INTEGER DEFAULT NULL,
+            embedding_model TEXT NOT NULL,
+            dims INTEGER NOT NULL,
+            vector BLOB NOT NULL,
+            created_at TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'long_term_fact',
+            relevance REAL NOT NULL DEFAULT 0.5,
+            sensitive INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO conversations VALUES ('legacy', 'Legacy', '2025-01-01T00:00:00+00:00', '2025-01-01T00:00:00+00:00')"
+    )
+    conn.execute(
+        "INSERT INTO messages (conversation_id, role, content, created_at) VALUES ('legacy', 'user', 'Old prompt', '2025-01-01T00:00:00+00:00')"
+    )
+    conn.execute(
+        "INSERT INTO messages (conversation_id, role, content, created_at) VALUES ('legacy', 'assistant', 'Old answer', '2025-01-01T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    storage = Storage(db_path)
+    try:
+        legacy_messages = storage.get_messages("legacy")
+        assert [m.content for m in legacy_messages] == ["Old prompt", "Old answer"]
+        # Older conversations never fabricate reasoning.
+        assert [m.reasoning for m in legacy_messages] == ["", ""]
+
+        user = storage.add_message("legacy", "user", "New prompt")
+        assistant = storage.add_message(
+            "legacy",
+            "assistant",
+            "New visible answer",
+            reasoning="New private reasoning",
+        )
+        assert assistant.content == "New visible answer"
+        assert assistant.reasoning == "New private reasoning"
+        storage.save_message_reasoning(assistant.id, "legacy", "Updated private reasoning")
+        storage.save_message_reasoning(assistant.id, "legacy", "Updated private reasoning")
+        messages = storage.get_messages("legacy")
+        assert [m.reasoning for m in messages] == ["", "", "", "Updated private reasoning"]
+        assert storage._conn.execute("SELECT COUNT(*) FROM message_reasoning").fetchone()[0] == 1
+
+        context, _used = storage.build_shared_context(
+            "legacy", system_prompt="System", context_limit=4096, response_reserve=256
+        )
+        flat_context = "\n".join(item["content"] for item in context)
+        assert "New visible answer" in flat_context
+        assert "Updated private reasoning" not in flat_context
+
+        storage.delete_conversation("legacy")
+        assert storage._conn.execute("SELECT COUNT(*) FROM message_reasoning").fetchone()[0] == 0
+        assert storage._conn.execute("SELECT COUNT(*) FROM messages WHERE conversation_id='legacy'").fetchone()[0] == 0
+        assert storage.get_messages("legacy") == []
+        assert user.content == "New prompt"
+    finally:
+        storage.close()
